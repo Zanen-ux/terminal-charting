@@ -64,12 +64,13 @@
           <div class="menu-title">Order Flow (Crypto &amp; Acciones/Futuros)</div>
           <button id="btnAddCvdInd" class="menu-action">+ CVD (Cumulative Volume Delta)</button>
           <button id="btnAddFootprintInd" class="menu-action">+ Footprint (Bid × Ask + Imbalances)</button>
-	  <button id="btnAddBigTradesInd" class="menu-action">+ Big Trades (Burbujas Institucionales)	</button>
-	<button id="btnAddClusterStatInd" class="menu-action">+ Cluster Statistic (Tabla ATAS)</button>
+          <button id="btnAddBigTradesInd" class="menu-action">+ Big Trades (Burbujas Institucionales)</button>
+          <button id="btnAddClusterStatInd" class="menu-action">+ Cluster Statistic (Tabla ATAS)</button>
           <div class="menu-sep"></div>
           <div class="menu-title">Perfil de Volumen y Market Profile</div>
           <button id="btnAddSvpInd" class="menu-action">+ Perfil de Volumen de Sesión (SVP)</button>
           <button id="btnAddTpoInd" class="menu-action">+ TPO / Market Profile + Imbalances</button>
+          <button id="btnAddCrtInd" class="menu-action">+ CRT (Candle Range Theory H4 / 1D / 1W)</button>
           <div class="menu-sep"></div>
           <div class="menu-title">Volumen</div>
           <button id="btnAddVolumeInd" class="menu-action">+ Volumen + Media Móvil</button>
@@ -88,6 +89,9 @@
       </button>
       <button id="btnFrvpSettings" class="topbar-btn" title="Configuración por defecto FRVP">⚙ FRVP</button>
       <button id="btnThemeSettings" class="topbar-btn" title="Colores de velas y fondo">🎨 Tema</button>
+      <button id="btnOpenResearch" class="topbar-btn research-top-btn" title="Research Fundamental, Scorecard y Macro (Alt+R)">
+        📊 Research
+      </button>
     </div>
 
     <div class="topbar-center">
@@ -263,18 +267,19 @@
         </div>
         <canvas id="cvdCanvas"></canvas>
       </div>
-	<!-- SUB-PANEL INFERIOR: CLUSTER STATISTIC (ATAS) -->
-<div id="clusterStatPaneWrapper" class="cvd-pane-wrapper hidden" style="border-top: 1px solid #222938;">
-  <div id="csResizer" class="cvd-resizer" title="Arrastrar para redimensionar Cluster Statistic"></div>
-  <div class="cvd-hud">
-    <span class="cvd-dot" style="background:#00e676;"></span>
-    <span id="csHudTitle" class="cvd-title">Cluster Statistic</span>
-    <span id="csHudValues" class="cvd-values">Hover sobre una vela para ver detalle</span>
-    <button id="btnConfigCsPane" class="cvd-mini-btn" title="Configurar Cluster Statistic">⚙</button>
-    <button id="btnCloseCsPane" class="cvd-mini-btn danger" title="Ocultar / Eliminar">✕</button>
-  </div>
-  <canvas id="clusterStatCanvas" style="width:100%; height:100%; display:block;"></canvas>
-</div>
+
+      <!-- SUB-PANEL INFERIOR: CLUSTER STATISTIC (ATAS) -->
+      <div id="clusterStatPaneWrapper" class="cvd-pane-wrapper hidden" style="border-top: 1px solid #222938;">
+        <div id="csResizer" class="cvd-resizer" title="Arrastrar para redimensionar Cluster Statistic"></div>
+        <div class="cvd-hud">
+          <span class="cvd-dot" style="background:#00e676;"></span>
+          <span id="csHudTitle" class="cvd-title">Cluster Statistic</span>
+          <span id="csHudValues" class="cvd-values">Hover sobre una vela para ver detalle</span>
+          <button id="btnConfigCsPane" class="cvd-mini-btn" title="Configurar Cluster Statistic">⚙</button>
+          <button id="btnCloseCsPane" class="cvd-mini-btn danger" title="Ocultar / Eliminar">✕</button>
+        </div>
+        <canvas id="clusterStatCanvas" style="width:100%; height:100%; display:block;"></canvas>
+      </div>
     </main>
 
     <!-- PANEL DERECHO: WATCHLISTS POR CATEGORÍA -->
@@ -451,6 +456,42 @@
       <div id="objModalBody" class="modal-body"></div>
       <div class="modal-footer">
         <button id="btnSaveObjModal" class="btn-primary">Aplicar Cambios</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL MÓDULO DE RESEARCH FUNDAMENTAL, TÉCNICO Y MACRO -->
+  <div id="researchModal" class="modal hidden">
+    <div class="modal-card research-modal-card">
+      <div class="modal-header">
+        <div class="res-header-left">
+          <h3 id="resModalTitle">📊 Research — MU</h3>
+          <span id="resAssetBadge" class="hud-feed">STOCK</span>
+          <span id="resScoreBadge" class="res-score-pill">Score: --/100</span>
+        </div>
+        <div class="res-header-actions">
+          <button type="button" id="btnAutoFetchResearch" class="btn-secondary" title="Consultar métricas fundamentales y contexto actual">
+            ↻ Actualizar Datos
+          </button>
+          <button class="close-modal" data-close="researchModal">✕</button>
+        </div>
+      </div>
+
+      <div class="res-tabs" id="resTabBar">
+        <button type="button" class="res-tab active" data-res-tab="scorecard">🎯 Scorecard & Tesis</button>
+        <button type="button" class="res-tab" data-res-tab="fundamental">📑 Fundamental & Valuación</button>
+        <button type="button" class="res-tab" data-res-tab="mtf">📐 Confluencia MTF & Order Flow</button>
+        <button type="button" class="res-tab" data-res-tab="macro">🌐 Contexto Macro & Catalizadores</button>
+      </div>
+
+      <div id="resModalBody" class="modal-body res-body"></div>
+
+      <div class="modal-footer" style="justify-content: space-between;">
+        <span id="resSyncStatus" class="modal-note">Sincronizado con perfil local + Gist</span>
+        <div style="display:flex; gap:8px;">
+          <button type="button" id="btnExportResearchMd" class="btn-secondary">📋 Copiar Ficha</button>
+          <button type="button" id="btnSaveResearch" class="btn-primary">💾 Guardar Ficha</button>
+        </div>
       </div>
     </div>
   </div>
