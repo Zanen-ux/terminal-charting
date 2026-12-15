@@ -65,6 +65,7 @@
           <button id="btnAddCvdInd" class="menu-action">+ CVD (Cumulative Volume Delta)</button>
           <button id="btnAddFootprintInd" class="menu-action">+ Footprint (Bid × Ask + Imbalances)</button>
 	  <button id="btnAddBigTradesInd" class="menu-action">+ Big Trades (Burbujas Institucionales)	</button>
+	<button id="btnAddClusterStatInd" class="menu-action">+ Cluster Statistic (Tabla ATAS)</button>
           <div class="menu-sep"></div>
           <div class="menu-title">Perfil de Volumen y Market Profile</div>
           <button id="btnAddSvpInd" class="menu-action">+ Perfil de Volumen de Sesión (SVP)</button>
@@ -116,6 +117,9 @@
       </button>
       <button class="tool-btn" data-tool="hline" title="Línea Horizontal">
         <svg viewBox="0 0 24 24"><line x1="3" y1="12" x2="21" y2="12"/><circle cx="12" cy="12" r="2.2"/></svg>
+      </button>
+      <button class="tool-btn" data-tool="hray" title="Rayo Horizontal">
+        <svg viewBox="0 0 24 24"><circle cx="6" cy="12" r="2.3"/><line x1="8" y1="12" x2="21" y2="12"/><polyline points="17 8 21 12 17 16"/></svg>
       </button>
       <button class="tool-btn" data-tool="trendline" title="Línea de Tendencia">
         <svg viewBox="0 0 24 24"><line x1="4" y1="19" x2="20" y2="5"/><circle cx="4" cy="19" r="2"/><circle cx="20" cy="5" r="2"/></svg>
@@ -211,6 +215,9 @@
           <button id="ctxAddHlineBtn" class="ctx-item">
             <span>➖ Línea horizontal en este nivel</span>
           </button>
+          <button id="ctxAddHrayBtn" class="ctx-item">
+            <span>➡️ Rayo horizontal desde aquí</span>
+          </button>
           <div class="ctx-sep"></div>
           <button id="ctxOpenAlertsBtn" class="ctx-item">
             <span>📋 Ver todas las alertas</span>
@@ -226,6 +233,7 @@
         <!-- BARRA FLOTANTE PARA EL DIBUJO SELECCIONADO -->
         <div id="floatingObjBar" class="floating-obj-bar hidden">
           <span id="selectedObjTitle" class="obj-title">Objeto</span>
+          <select id="selQuickPreset" class="quick-preset-select hidden" title="Aplicar configuración guardada (Preset)"></select>
           <button id="btnAlertSelectedObj" class="hidden" title="Crear alerta en este nivel">🔔 Alerta</button>
           <button id="btnEditSelectedObj" title="Configurar / Presets">⚙ Configurar</button>
           <button id="btnDeleteSelectedObj" class="danger" title="Eliminar objeto (Supr)">🗑 Eliminar</button>
@@ -255,6 +263,18 @@
         </div>
         <canvas id="cvdCanvas"></canvas>
       </div>
+	<!-- SUB-PANEL INFERIOR: CLUSTER STATISTIC (ATAS) -->
+<div id="clusterStatPaneWrapper" class="cvd-pane-wrapper hidden" style="border-top: 1px solid #222938;">
+  <div id="csResizer" class="cvd-resizer" title="Arrastrar para redimensionar Cluster Statistic"></div>
+  <div class="cvd-hud">
+    <span class="cvd-dot" style="background:#00e676;"></span>
+    <span id="csHudTitle" class="cvd-title">Cluster Statistic</span>
+    <span id="csHudValues" class="cvd-values">Hover sobre una vela para ver detalle</span>
+    <button id="btnConfigCsPane" class="cvd-mini-btn" title="Configurar Cluster Statistic">⚙</button>
+    <button id="btnCloseCsPane" class="cvd-mini-btn danger" title="Ocultar / Eliminar">✕</button>
+  </div>
+  <canvas id="clusterStatCanvas" style="width:100%; height:100%; display:block;"></canvas>
+</div>
     </main>
 
     <!-- PANEL DERECHO: WATCHLISTS POR CATEGORÍA -->

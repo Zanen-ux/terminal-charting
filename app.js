@@ -373,6 +373,8 @@ const state = {
   activeTool: "cursor",
   magnetEnabled: false,
   ctrlPressed: false,
+  shiftPressed: false,
+  maSnapPoint: null,
   pendingPoint: null,
   mousePos: null,
   contextMenuPoint: null,
@@ -1496,6 +1498,24 @@ document.getElementById("ctxAddHlineBtn").addEventListener("click", () => {
   selectDrawing(item.id);
 });
 
+document.getElementById("ctxAddHrayBtn").addEventListener("click", () => {
+  const pt = state.contextMenuPoint;
+  hideContextMenu();
+  if (!pt) return;
+  const item = {
+    id: "drw_" + Date.now(),
+    type: "hray",
+    pt: { time: pt.time, futureBars: pt.futureBars || 0, price: pt.price },
+    color: "#4299e1",
+    lineStyle: "solid",
+    lineWidth: 1.4,
+    visibleTimeframes: [...ALL_TIMEFRAMES]
+  };
+  getCurrentDrawings().push(item);
+  scheduleCloudSave();
+  selectDrawing(item.id);
+});
+
 document.getElementById("ctxOpenAlertsBtn").addEventListener("click", () => {
   hideContextMenu();
   openAlertsModal();
@@ -2272,41 +2292,108 @@ function getEffectiveTimeForFilter(pt) {
   return last.time + pt.futureBars * stepSec;
 }
 
-function applyMagnet(x, y, rawPt, forceCtrl = false) {
-  const active = state.magnetEnabled || state.ctrlPressed || forceCtrl;
-  updateMagnetIndicator(active);
+function getMovingAverageCandidatesAtIdx(idx) {
+  const out = [];
+  if (idx < 0 || idx >= state.candles.length) return out;
+  const prof = getCurrentProfile();
+  const group = prof.indicators.find(i => i.type === "MA_GROUP" && i.visible !== false);
+  if (!group || !Array.isArray(group.items)) return out;
 
-  if (!active || !rawPt || !state.candles.length || rawPt.futureBars > 0) {
+  const targetTime = state.candles[idx].time;
+  group.items.forEach(maItem => {
+    if (maItem.visible === false) return;
+    const period = maItem.period || 20;
+    if (idx < period - 1) return;
+    let val = null;
+    if (maItem.type === "SMA") {
+      let sum = 0;
+      for (let k = idx - period + 1; k <= idx; k++) sum += state.candles[k].close;
+      val = sum / period;
+    } else {
+      const kMult = 2 / (period + 1);
+      let ema = state.candles[0].close;
+      for (let k = 1; k <= idx; k++) {
+        ema = state.candles[k].close * kMult + ema * (1 - kMult);
+      }
+      val = ema;
+    }
+    if (val !== null && Number.isFinite(val)) {
+      out.push({
+        price: val,
+        label: `${maItem.type} ${period}`,
+        color: maItem.color || "#ffffff",
+        time: targetTime
+      });
+    }
+  });
+  return out;
+}
+
+function applyMagnet(x, y, rawPt, forceCtrl = false) {
+  const ohlcActive = state.magnetEnabled || state.ctrlPressed || forceCtrl;
+  state.maSnapPoint = null;
+
+  if (!rawPt || !state.candles.length || rawPt.futureBars > 0) {
+    updateMagnetIndicator(ohlcActive);
     return rawPt;
   }
 
   let idx = state.candles.findIndex(c => c.time >= rawPt.time);
   if (idx === -1) idx = state.candles.length - 1;
   const bar = state.candles[idx];
-  const candidates = [bar.open, bar.high, bar.low, bar.close];
   const mainSeries = getActiveMainSeries();
 
-  let bestPrice = rawPt.price;
-  let bestDist = Infinity;
-  candidates.forEach(p => {
-    const py = mainSeries.priceToCoordinate(p);
+  // 1. Imantación libre a Medias Móviles (activa al desplazar el cursor sobre las líneas)
+  const maCandidates = getMovingAverageCandidatesAtIdx(idx);
+  let bestMa = null;
+  let bestMaDist = Infinity;
+  maCandidates.forEach(mc => {
+    const py = mainSeries.priceToCoordinate(mc.price);
     if (py !== null) {
       const dist = Math.abs(py - y);
-      if (dist < bestDist) {
-        bestDist = dist;
-        bestPrice = p;
+      if (dist < bestMaDist) {
+        bestMaDist = dist;
+        bestMa = mc;
       }
     }
   });
 
-  if (state.ctrlPressed || forceCtrl || bestDist <= 55) {
-    return { time: bar.time, futureBars: 0, price: bestPrice };
+  // 2. Imantación a OHLC de velas cuando el imán manual o Ctrl están activos
+  let bestOhlcPrice = rawPt.price;
+  let bestOhlcDist = Infinity;
+  if (ohlcActive) {
+    [bar.open, bar.high, bar.low, bar.close].forEach(p => {
+      const py = mainSeries.priceToCoordinate(p);
+      if (py !== null) {
+        const dist = Math.abs(py - y);
+        if (dist < bestOhlcDist) {
+          bestOhlcDist = dist;
+          bestOhlcPrice = p;
+        }
+      }
+    });
   }
+
+  const maSnapThreshold = ohlcActive ? 35 : 14;
+  if (bestMa && bestMaDist <= maSnapThreshold && (!ohlcActive || bestMaDist <= bestOhlcDist)) {
+    state.maSnapPoint = bestMa;
+    updateMagnetIndicator(true, `🧲 ${bestMa.label} (${bestMa.price.toFixed(2)})`);
+    return { time: bar.time, futureBars: 0, price: bestMa.price };
+  }
+
+  if (ohlcActive && (state.ctrlPressed || forceCtrl || bestOhlcDist <= 55)) {
+    updateMagnetIndicator(true, "🧲 Imán OHLC activo");
+    return { time: bar.time, futureBars: 0, price: bestOhlcPrice };
+  }
+
+  updateMagnetIndicator(ohlcActive);
   return rawPt;
 }
 
-function updateMagnetIndicator(show) {
+function updateMagnetIndicator(show, text = "🧲 Imán activo (Ctrl)") {
   const pill = document.getElementById("magnetIndicator");
+  if (!pill) return;
+  pill.textContent = text;
   pill.classList.toggle("hidden", !show);
 }
 
@@ -2855,7 +2942,12 @@ function renderOverlay() {
 
   if (state.pendingPoint && state.mousePos) {
     const t = state.activeTool;
-    if (t === "trendline") listToDraw.push({ id: "_prev", type: "trendline", p1: state.pendingPoint, p2: state.mousePos, preview: true });
+    if (t === "trendline") {
+      const p2Prev = state.shiftPressed
+        ? { ...state.mousePos, price: state.pendingPoint.price }
+        : state.mousePos;
+      listToDraw.push({ id: "_prev", type: "trendline", p1: state.pendingPoint, p2: p2Prev, preview: true });
+    }
     else if (t === "rect") listToDraw.push({ id: "_prev", type: "rect", p1: state.pendingPoint, p2: state.mousePos, color: "#2962ff", opacity: 0.16, preview: true });
     else if (t === "fib") listToDraw.push({ id: "_prev", type: "fib", p1: state.pendingPoint, p2: state.mousePos, preview: true });
     else if (t === "frvp") listToDraw.push({ id: "_prev", type: "frvp", pt1: state.pendingPoint, pt2: state.mousePos, config: state.frvpDefault, preview: true });
@@ -2878,6 +2970,27 @@ function renderOverlay() {
       ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(plotRightX, y); ctx.stroke();
       ctx.setLineDash([]);
       if (isSel) drawHandle(plotRightX * 0.5, y);
+    }
+
+    if (d.type === "hray") {
+      const xStart = chartPointToX(d.pt);
+      const y = mainSeries.priceToCoordinate(d.pt.price);
+      if (xStart === null || y === null) return;
+      const rayCol = d.color || "#4299e1";
+      ctx.strokeStyle = rayCol;
+      ctx.lineWidth = d.lineWidth || 1.4;
+      ctx.setLineDash(getCanvasLineDash(style));
+      ctx.beginPath(); ctx.moveTo(xStart, y); ctx.lineTo(plotRightX, y); ctx.stroke();
+      ctx.setLineDash([]);
+      if (isSel) {
+        drawHandle(xStart, y, "#ffffff", rayCol);
+        drawHandle((xStart + plotRightX) * 0.5, y);
+      } else {
+        ctx.fillStyle = rayCol;
+        ctx.beginPath();
+        ctx.arc(xStart, y, 3, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
 
     if (d.type === "trendline") {
@@ -2906,7 +3019,13 @@ function renderOverlay() {
       ctx.setLineDash(getCanvasLineDash(style));
       ctx.strokeRect(left, top, w, h);
       ctx.setLineDash([]);
-      if (isSel) { drawHandle(x1, y1); drawHandle(x2, y2); }
+      if (isSel) {
+        const midY = (y1 + y2) * 0.5;
+        drawHandle(x1, y1);
+        drawHandle(x2, y2);
+        drawHandle(left, midY, "#2962ff", "#ffffff");
+        drawHandle(left + w, midY, "#2962ff", "#ffffff");
+      }
     }
 
     if (d.type === "fib") {
@@ -2916,6 +3035,9 @@ function renderOverlay() {
       const left = Math.min(x1, x2);
       const right = d.extendRight ? plotRightX : Math.max(x1, x2);
       const levels = [...(d.levels || [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1])].sort((a, b) => a - b);
+      const useLog = d.logScale !== false && d.p1.price > 0 && d.p2.price > 0;
+      const log1 = useLog ? Math.log(d.p1.price) : 0;
+      const log2 = useLog ? Math.log(d.p2.price) : 0;
       const diff = d.p2.price - d.p1.price;
 
       ctx.strokeStyle = "rgba(140, 150, 170, 0.45)";
@@ -2924,7 +3046,9 @@ function renderOverlay() {
 
       ctx.setLineDash(getCanvasLineDash(style));
       levels.forEach(lvl => {
-        const priceAtLvl = d.p2.price - diff * lvl;
+        const priceAtLvl = useLog
+          ? Math.exp(log2 - (log2 - log1) * lvl)
+          : (d.p2.price - diff * lvl);
         const yLvl = mainSeries.priceToCoordinate(priceAtLvl);
         if (yLvl === null) return;
         const col = (lvl === 0.5 || lvl === 0.618) ? "#f6ad55" : (d.color || "#63b3ed");
@@ -3195,6 +3319,22 @@ function renderOverlay() {
     ctx.fillText(`🔔 ${al.price.toFixed(2)}`, plotRightX - 74, y - 3);
   });
 
+  if (state.maSnapPoint) {
+    const mxSnap = chartPointToX({ time: state.maSnapPoint.time, futureBars: 0 });
+    const mySnap = mainSeries.priceToCoordinate(state.maSnapPoint.price);
+    if (mxSnap !== null && mySnap !== null) {
+      ctx.save();
+      ctx.fillStyle = state.maSnapPoint.color || "#ffffff";
+      ctx.strokeStyle = "#0b0e14";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(mxSnap, mySnap, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
   drawCurrentPriceCountdownBadge(rect);
 }
 
@@ -3222,6 +3362,14 @@ function findHandleAt(mx, my) {
     const y = mainSeries.priceToCoordinate(d.price);
     if (y !== null && Math.abs(my - y) < 12) return { drawing: d, handle: "price" };
   }
+  if (d.type === "hray") {
+    const xStart = chartPointToX(d.pt);
+    const y = mainSeries.priceToCoordinate(d.pt.price);
+    if (xStart !== null && y !== null) {
+      if (distPoint(mx, my, xStart, y) < 15) return { drawing: d, handle: "hrayAnchor" };
+      if (mx >= xStart && Math.abs(my - y) < 10) return { drawing: d, handle: "hrayPrice" };
+    }
+  }
   if (d.type === "avwap") {
     const res = calculateDrawingAVWAP(d);
     if (!res || !res.points.length) return null;
@@ -3229,7 +3377,17 @@ function findHandleAt(mx, my) {
     const ay = mainSeries.priceToCoordinate(res.points[0].vwap);
     if (distPoint(mx, my, ax, ay) < 16) return { drawing: d, handle: "anchor" };
   }
-  if (d.type === "trendline" || d.type === "rect" || d.type === "fib") {
+  if (d.type === "rect") {
+    const x1 = chartPointToX(d.p1), y1 = mainSeries.priceToCoordinate(d.p1.price);
+    const x2 = chartPointToX(d.p2), y2 = mainSeries.priceToCoordinate(d.p2.price);
+    const left = Math.min(x1, x2), right = Math.max(x1, x2);
+    const midY = (y1 + y2) * 0.5;
+    if (distPoint(mx, my, left, midY) < 15) return { drawing: d, handle: "rectLeftMid" };
+    if (distPoint(mx, my, right, midY) < 15) return { drawing: d, handle: "rectRightMid" };
+    if (distPoint(mx, my, x1, y1) < 14) return { drawing: d, handle: "p1" };
+    if (distPoint(mx, my, x2, y2) < 14) return { drawing: d, handle: "p2" };
+  }
+  if (d.type === "trendline" || d.type === "fib") {
     const x1 = chartPointToX(d.p1), y1 = mainSeries.priceToCoordinate(d.p1.price);
     const x2 = chartPointToX(d.p2), y2 = mainSeries.priceToCoordinate(d.p2.price);
     if (distPoint(mx, my, x1, y1) < 14) return { drawing: d, handle: "p1" };
@@ -3274,6 +3432,10 @@ function hitTestDrawing(mx, my) {
     if (d.type === "hline") {
       const y = mainSeries.priceToCoordinate(d.price);
       if (y !== null && Math.abs(my - y) < 8) return d;
+    } else if (d.type === "hray") {
+      const xStart = chartPointToX(d.pt);
+      const y = mainSeries.priceToCoordinate(d.pt.price);
+      if (xStart !== null && y !== null && mx >= xStart - 6 && Math.abs(my - y) < 8) return d;
     } else if (d.type === "avwap") {
       const res = calculateDrawingAVWAP(d);
       if (!res || !res.points.length) continue;
@@ -3316,33 +3478,76 @@ function hitTestDrawing(mx, my) {
   return null;
 }
 
+function applyPresetDataToDrawing(d, presetData) {
+  if (!d || !presetData) return;
+  if (d.type === "frvp") {
+    d.config = JSON.parse(JSON.stringify(presetData));
+  } else {
+    Object.assign(d, JSON.parse(JSON.stringify(presetData)));
+  }
+  scheduleCloudSave();
+  requestRedraw();
+}
+
+function populateQuickPresetDropdown(d) {
+  const sel = document.getElementById("selQuickPreset");
+  if (!sel) return;
+  const presetSupported = ["frvp", "avwap", "hline", "hray", "rect", "trendline", "fib"];
+  if (!d || !presetSupported.includes(d.type)) {
+    sel.classList.add("hidden");
+    sel.innerHTML = "";
+    return;
+  }
+  const presets = getPresetsForType(d.type);
+  sel.innerHTML = `<option value="">🎨 Presets (${presets.length})</option>` +
+    presets.map((p, idx) => `<option value="${idx}">${p.name}</option>`).join("");
+  sel.classList.remove("hidden");
+}
+
+document.getElementById("selQuickPreset").addEventListener("change", e => {
+  const idxStr = e.target.value;
+  if (idxStr === "") return;
+  const d = getCurrentDrawings().find(item => item.id === state.selectedDrawingId);
+  if (!d) return;
+  const preset = getPresetsForType(d.type)[parseInt(idxStr, 10)];
+  if (preset) {
+    applyPresetDataToDrawing(d, preset.data);
+    setStatus(`Preset "${preset.name}" aplicado`, "ok");
+  }
+  e.target.value = "";
+});
+
 function selectDrawing(id) {
   state.selectedDrawingId = id;
   const bar = document.getElementById("floatingObjBar");
   const alertBtn = document.getElementById("btnAlertSelectedObj");
+  const presetSel = document.getElementById("selQuickPreset");
   if (!id) {
     bar.classList.add("hidden");
     alertBtn.classList.add("hidden");
+    if (presetSel) presetSel.classList.add("hidden");
     requestRedraw();
     return;
   }
   const d = getCurrentDrawings().find(item => item.id === id);
   if (!d) return;
   const names = {
-    hline: "Línea Horizontal", trendline: "Línea Tendencia", rect: "Rectángulo",
+    hline: "Línea Horizontal", hray: "Rayo Horizontal", trendline: "Línea Tendencia", rect: "Rectángulo",
     fib: "Fibonacci", long: "Posición Long", short: "Posición Short",
     frvp: "FRVP", avwap: "Anchored VWAP"
   };
   document.getElementById("selectedObjTitle").textContent = names[d.type] || "Dibujo";
-  alertBtn.classList.toggle("hidden", d.type !== "hline");
+  alertBtn.classList.toggle("hidden", d.type !== "hline" && d.type !== "hray");
+  populateQuickPresetDropdown(d);
   bar.classList.remove("hidden");
   requestRedraw();
 }
 
 document.getElementById("btnAlertSelectedObj").addEventListener("click", () => {
   const d = getCurrentDrawings().find(item => item.id === state.selectedDrawingId);
-  if (!d || d.type !== "hline") return;
-  openAlertsModal(d.price, `Nivel horizontal ${d.price.toFixed(2)}`);
+  if (!d || (d.type !== "hline" && d.type !== "hray")) return;
+  const targetP = d.type === "hray" ? d.pt.price : d.price;
+  openAlertsModal(targetP, `Nivel ${targetP.toFixed(2)}`);
 });
 
 chartContainer.addEventListener("mousedown", e => {
@@ -3364,7 +3569,8 @@ chartContainer.addEventListener("mousedown", e => {
 
 window.addEventListener("mousemove", e => {
   state.ctrlPressed = e.ctrlKey || e.metaKey;
-  updateMagnetIndicator(state.magnetEnabled || state.ctrlPressed);
+  state.shiftPressed = e.shiftKey;
+  updateMagnetIndicator(state.magnetEnabled || state.ctrlPressed || Boolean(state.maSnapPoint));
 
   const rect = chartContainer.getBoundingClientRect();
   const mx = e.clientX - rect.left;
@@ -3374,9 +3580,9 @@ window.addEventListener("mousemove", e => {
     const hoverHandle = findHandleAt(mx, my);
     if (hoverHandle) {
       const h = hoverHandle.handle;
-      chartContainer.style.cursor = (h === "tp" || h === "sl" || h === "entryOnly" || h === "price")
+      chartContainer.style.cursor = (h === "tp" || h === "sl" || h === "entryOnly" || h === "price" || h === "hrayPrice")
         ? "ns-resize"
-        : (h === "right" || h === "pt1" || h === "pt2" || h === "anchor") ? "ew-resize" : "grab";
+        : (h === "right" || h === "pt1" || h === "pt2" || h === "anchor" || h === "rectLeftMid" || h === "rectRightMid") ? "ew-resize" : "grab";
     } else {
       chartContainer.style.cursor = "";
     }
@@ -3392,9 +3598,33 @@ window.addEventListener("mousemove", e => {
 
   const { drawing: d, handle } = state.draggingState;
   if (handle === "price") d.price = snapped.price;
+  else if (handle === "hrayPrice") d.pt.price = snapped.price;
+  else if (handle === "hrayAnchor") d.pt = { time: snapped.time, futureBars: snapped.futureBars || 0, price: snapped.price };
   else if (handle === "anchor") d.pt = { time: snapped.time, futureBars: 0 };
-  else if (handle === "p1") d.p1 = snapped;
-  else if (handle === "p2") d.p2 = snapped;
+  else if (handle === "rectLeftMid" || handle === "rectRightMid") {
+    const x1 = chartPointToX(d.p1);
+    const x2 = chartPointToX(d.p2);
+    const p1IsLeft = x1 <= x2;
+    const targetCorner = (handle === "rectLeftMid")
+      ? (p1IsLeft ? d.p1 : d.p2)
+      : (p1IsLeft ? d.p2 : d.p1);
+    targetCorner.time = snapped.time;
+    targetCorner.futureBars = snapped.futureBars || 0;
+  }
+  else if (handle === "p1") {
+    if (d.type === "trendline" && e.shiftKey) {
+      d.p1 = { ...snapped, price: d.p2.price };
+    } else {
+      d.p1 = snapped;
+    }
+  }
+  else if (handle === "p2") {
+    if (d.type === "trendline" && e.shiftKey) {
+      d.p2 = { ...snapped, price: d.p1.price };
+    } else {
+      d.p2 = snapped;
+    }
+  }
   else if (handle === "pt1") d.pt1 = snapped;
   else if (handle === "pt2") d.pt2 = snapped;
   else if (handle === "tp") d.tp = snapped.price;
@@ -3419,11 +3649,20 @@ window.addEventListener("mouseup", () => {
 // 17. EVENTOS DEL GRÁFICO Y TECLADO
 // ============================================================================
 chart.subscribeCrosshairMove(param => {
-  if (!param.point) return;
+  const hadMaSnap = Boolean(state.maSnapPoint);
+  if (!param.point) {
+    if (hadMaSnap) {
+      state.maSnapPoint = null;
+      updateMagnetIndicator(state.magnetEnabled || state.ctrlPressed);
+      requestRedraw();
+    }
+    return;
+  }
   const rawPt = xToChartPoint(param.point.x, param.point.y);
   if (rawPt) {
     state.mousePos = applyMagnet(param.point.x, param.point.y, rawPt);
   }
+  if (hadMaSnap || state.maSnapPoint) requestRedraw();
   const bar = param.seriesData.get(candleSeries);
   if (bar) {
     document.getElementById("hudOhlc").textContent =
@@ -3493,6 +3732,23 @@ chart.subscribeClick(param => {
     return;
   }
 
+  if (state.activeTool === "hray") {
+    const item = {
+      id: "drw_" + Date.now(),
+      type: "hray",
+      pt: { time: pt.time, futureBars: pt.futureBars || 0, price: pt.price },
+      color: "#4299e1",
+      lineStyle: "solid",
+      lineWidth: 1.4,
+      visibleTimeframes: [...ALL_TIMEFRAMES]
+    };
+    getCurrentDrawings().push(item);
+    scheduleCloudSave();
+    selectDrawing(item.id);
+    setTool("cursor");
+    return;
+  }
+
   if (state.activeTool === "long" || state.activeTool === "short") {
     const isLong = state.activeTool === "long";
     const pt2 = { time: pt.time, futureBars: (pt.futureBars || 0) + 15, price: pt.price };
@@ -3528,7 +3784,8 @@ chart.subscribeClick(param => {
 
     let item = null;
     if (state.activeTool === "trendline") {
-      item = { id: "drw_" + Date.now(), type: "trendline", p1: state.pendingPoint, p2: pt, color: "#63b3ed", lineStyle: "solid", lineWidth: 1.5, visibleTimeframes: [...ALL_TIMEFRAMES] };
+      const p2Final = state.shiftPressed ? { ...pt, price: state.pendingPoint.price } : pt;
+      item = { id: "drw_" + Date.now(), type: "trendline", p1: state.pendingPoint, p2: p2Final, color: "#63b3ed", lineStyle: "solid", lineWidth: 1.5, visibleTimeframes: [...ALL_TIMEFRAMES] };
     } else if (state.activeTool === "rect") {
       item = { id: "drw_" + Date.now(), type: "rect", p1: state.pendingPoint, p2: pt, color: "#2962ff", lineStyle: "solid", lineWidth: 1.2, opacity: 0.16, visibleTimeframes: [...ALL_TIMEFRAMES] };
     } else if (state.activeTool === "fib") {
@@ -3537,6 +3794,7 @@ chart.subscribeClick(param => {
         type: "fib",
         p1: state.pendingPoint,
         p2: pt,
+        logScale: true,
         levels: [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1],
         color: "#63b3ed",
         lineStyle: "solid",
@@ -3571,6 +3829,10 @@ chart.timeScale().subscribeVisibleLogicalRangeChange(requestRedraw);
 window.addEventListener("resize", resizeCanvas);
 
 document.addEventListener("keydown", e => {
+  if (e.key === "Shift" || e.shiftKey) {
+    state.shiftPressed = true;
+    if (state.pendingPoint && state.activeTool === "trendline") requestRedraw();
+  }
   if (e.key === "Control" || e.key === "Meta" || e.ctrlKey) {
     state.ctrlPressed = true;
     updateMagnetIndicator(true);
@@ -3596,9 +3858,13 @@ document.addEventListener("keydown", e => {
 }, { capture: true });
 
 document.addEventListener("keyup", e => {
+  if (e.key === "Shift" || !e.shiftKey) {
+    state.shiftPressed = false;
+    if (state.pendingPoint && state.activeTool === "trendline") requestRedraw();
+  }
   if (e.key === "Control" || e.key === "Meta" || !e.ctrlKey) {
     state.ctrlPressed = false;
-    updateMagnetIndicator(state.magnetEnabled);
+    updateMagnetIndicator(state.magnetEnabled || Boolean(state.maSnapPoint));
   }
 }, { capture: true });
 
@@ -3934,6 +4200,28 @@ document.getElementById("btnEditSelectedObj").addEventListener("click", () => {
       closeObjModal();
     };
 
+  } else if (d.type === "hray") {
+    title.textContent = "Configurar Rayo Horizontal";
+    body.innerHTML += `
+      <label>Precio exacto <input type="number" step="0.01" id="edPrice" value="${d.pt.price.toFixed(2)}" /></label>
+      <label>Color ${renderDualColorInput("edColor", d.color || "#4299e1")}</label>
+      <label>Formato de trazado ${renderLineStyleSelect("edLineStyle", d.lineStyle || "solid")}</label>
+      <label>Grosor <input type="number" step="0.5" min="1" max="5" id="edWidth" value="${d.lineWidth || 1.4}" /></label>
+      ${renderTimeframeVisibilityHtml(d.visibleTimeframes, "edTfVis")}
+    `;
+    const readStyle = () => ({
+      color: readDualColorValue("edColor", "#4299e1"),
+      lineStyle: document.getElementById("edLineStyle").value,
+      lineWidth: parseFloat(document.getElementById("edWidth").value) || 1.4
+    });
+    wirePresets(readStyle, data => { Object.assign(d, data); closeObjModal(); });
+    document.getElementById("btnSaveObjModal").onclick = () => {
+      d.pt.price = parseFloat(document.getElementById("edPrice").value);
+      Object.assign(d, readStyle());
+      d.visibleTimeframes = readTimeframeVisibility(body, "edTfVis");
+      closeObjModal();
+    };
+
   } else if (d.type === "rect" || d.type === "trendline") {
     title.textContent = d.type === "rect" ? "Configurar Rectángulo" : "Configurar Línea de Tendencia";
     body.innerHTML += `
@@ -3991,6 +4279,7 @@ document.getElementById("btnEditSelectedObj").addEventListener("click", () => {
       <label>Color base ${renderDualColorInput("edColor", d.color || "#63b3ed")}</label>
       <label>Formato de trazado ${renderLineStyleSelect("edLineStyle", d.lineStyle || "solid")}</label>
       <label>Grosor de línea <input type="number" step="0.5" min="1" max="5" id="edWidth" value="${d.lineWidth || 1.2}" /></label>
+      <label class="checkbox-row"><input type="checkbox" id="edLogScale" ${d.logScale !== false ? "checked" : ""} /> Calcular niveles en escala logarítmica</label>
       <label class="checkbox-row"><input type="checkbox" id="edExt" ${d.extendRight ? "checked" : ""} /> Extender líneas a la derecha</label>
       <div class="menu-title">Niveles activos</div>
       <div class="fib-grid" id="fibGridContainer">${renderFibBoxes(allDisplayed)}</div>
@@ -4023,6 +4312,7 @@ document.getElementById("btnEditSelectedObj").addEventListener("click", () => {
         color: readDualColorValue("edColor", "#63b3ed"),
         lineStyle: document.getElementById("edLineStyle").value,
         lineWidth: parseFloat(document.getElementById("edWidth").value) || 1.2,
+        logScale: document.getElementById("edLogScale").checked,
         extendRight: document.getElementById("edExt").checked,
         levels: chosen.length ? chosen : [0, 0.5, 1]
       };
@@ -4045,6 +4335,7 @@ function closeObjModal() {
   if (state.selectedDrawingId) {
     const sel = getCurrentDrawings().find(d => d.id === state.selectedDrawingId);
     if (sel && !isVisibleInTimeframe(sel)) selectDrawing(null);
+    else if (sel) populateQuickPresetDropdown(sel);
   }
   scheduleCloudSave();
   requestRedraw();
@@ -6155,4 +6446,510 @@ document.querySelectorAll("[data-close]").forEach(btn => {
   });
 
   if (typeof syncIndicatorSeries === "function") syncIndicatorSeries();
+})();
+
+// ============================================================================
+// MÓDULO: CLUSTER STATISTIC (ESTILO ATAS — TABLA DE ORDER FLOW POR VELA)
+// ============================================================================
+(function initClusterStatisticModule() {
+  const DEFAULT_CS_CFG = {
+    showAsk: true,
+    showBid: true,
+    showDelta: true,
+    showDeltaPct: true,
+    showVolume: true,
+    showCumDelta: true,
+    sessionReset: false,
+    sessionPeriod: "D",
+    buyColor: "#089981",
+    sellColor: "#f23645",
+    volColor: "#2962ff",
+    showGrid: true,
+    visibleTimeframes: [...ALL_TIMEFRAMES]
+  };
+
+  state.csPaneHeight = parseInt(localStorage.getItem("tv_cs_height") || "155", 10);
+  state.csHoverIdx = -1;
+
+  function getActiveClusterStat() {
+    const prof = typeof getCurrentProfile === "function" ? getCurrentProfile() : null;
+    if (!prof || !Array.isArray(prof.indicators)) return null;
+    return prof.indicators.find(
+      i => i.type === "CLUSTER_STAT" && i.visible !== false &&
+        (typeof isVisibleInTimeframe !== "function" || isVisibleInTimeframe(i))
+    );
+  }
+
+  function estimateBuyVol(c) {
+    if (Number.isFinite(c.takerBuyVol)) return c.takerBuyVol;
+    const vol = c.volume || 0;
+    if (vol <= 0) return 0;
+    const rng = c.high - c.low;
+    if (rng <= 0) return c.close >= c.open ? vol * 0.6 : vol * 0.4;
+    const pos = Math.max(0, Math.min(1, (c.close - c.low) / rng));
+    const bias = c.close >= c.open ? 0.12 : -0.12;
+    return vol * Math.max(0.05, Math.min(0.95, pos * 0.76 + 0.12 + bias));
+  }
+
+  function fmtCompact(val, signed = false) {
+    if (!Number.isFinite(val)) return "-";
+    const sign = signed && val > 0 ? "+" : (val < 0 ? "-" : "");
+    const abs = Math.abs(val);
+    if (abs >= 1e9) return `${sign}${(abs / 1e9).toFixed(2)}B`;
+    if (abs >= 1e6) return `${sign}${(abs / 1e6).toFixed(2)}M`;
+    if (abs >= 1e3) return `${sign}${(abs / 1e3).toFixed(1)}K`;
+    if (abs >= 100) return `${sign}${Math.round(abs)}`;
+    if (abs >= 10) return `${sign}${abs.toFixed(1)}`;
+    if (abs > 0) return `${sign}${abs.toFixed(2)}`;
+    return "0";
+  }
+
+  function computeClusterStatsData(cfg) {
+    if (!Array.isArray(state.candles) || !state.candles.length) return [];
+    const route = typeof resolveSymbolRouting === "function"
+      ? resolveSymbolRouting(state.symbol)
+      : { type: "stock" };
+
+    let cumDelta = 0;
+    let prevSessKey = null;
+
+    return state.candles.map(c => {
+      if (cfg.sessionReset && typeof getPeriodSessionInfo === "function") {
+        const info = getPeriodSessionInfo(c.time, route.type, "ETH", cfg.sessionPeriod || "D");
+        if (info.key !== prevSessKey) {
+          cumDelta = 0;
+          prevSessKey = info.key;
+        }
+      }
+
+      let ask = 0;
+      let bid = 0;
+      const liveMap = state.liveFootprintMap instanceof Map ? state.liveFootprintMap.get(c.time) : null;
+
+      if (liveMap && liveMap.size > 0) {
+        liveMap.forEach(entry => {
+          ask += entry.ask || 0;
+          bid += entry.bid || 0;
+        });
+        const totalLive = ask + bid;
+        if ((c.volume || 0) > totalLive * 1.15) {
+          const rem = c.volume - totalLive;
+          const estRatio = c.volume > 0 ? estimateBuyVol(c) / c.volume : 0.5;
+          ask += rem * estRatio;
+          bid += rem * (1 - estRatio);
+        }
+      } else {
+        const vol = c.volume || 0;
+        ask = estimateBuyVol(c);
+        bid = Math.max(0, vol - ask);
+      }
+
+      const vol = ask + bid;
+      const delta = ask - bid;
+      const deltaPct = vol > 0 ? (delta / vol) * 100 : 0;
+      cumDelta += delta;
+
+      return { time: c.time, ask, bid, delta, deltaPct, vol, cumDelta };
+    });
+  }
+
+  function syncClusterStatPane() {
+    const wrapper = document.getElementById("clusterStatPaneWrapper");
+    if (!wrapper) return;
+    const cs = getActiveClusterStat();
+    if (cs) {
+      wrapper.classList.remove("hidden");
+      wrapper.style.height = `${Math.max(105, Math.min(360, state.csPaneHeight))}px`;
+    } else {
+      wrapper.classList.add("hidden");
+    }
+    const cRect = chartContainer.getBoundingClientRect();
+    if (cRect.width > 0 && cRect.height > 0) chart.resize(cRect.width, cRect.height);
+    if (typeof resizeCanvas === "function") resizeCanvas();
+  }
+
+  function renderClusterStatPane() {
+    const wrapper = document.getElementById("clusterStatPaneWrapper");
+    const canvas = document.getElementById("clusterStatCanvas");
+    const cs = getActiveClusterStat();
+    if (!wrapper || !canvas || wrapper.classList.contains("hidden") || !cs || !state.candles.length) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    if (canvas.width !== Math.round(rect.width * dpr) || canvas.height !== Math.round(rect.height * dpr)) {
+      canvas.width = Math.round(rect.width * dpr);
+      canvas.height = Math.round(rect.height * dpr);
+    }
+
+    const cctx = canvas.getContext("2d");
+    cctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    cctx.clearRect(0, 0, rect.width, rect.height);
+
+    const cfg = { ...DEFAULT_CS_CFG, ...cs };
+    const rowsDef = [];
+    if (cfg.showAsk !== false) rowsDef.push({ key: "ask", label: "Ask" });
+    if (cfg.showBid !== false) rowsDef.push({ key: "bid", label: "Bid" });
+    if (cfg.showDelta !== false) rowsDef.push({ key: "delta", label: "Delta" });
+    if (cfg.showDeltaPct !== false) rowsDef.push({ key: "deltaPct", label: "Delta %" });
+    if (cfg.showVolume !== false) rowsDef.push({ key: "vol", label: "Volume" });
+    if (cfg.showCumDelta !== false) rowsDef.push({ key: "cumDelta", label: "Cum. Δ" });
+    if (!rowsDef.length) return;
+
+    const range = chart.timeScale().getVisibleLogicalRange();
+    if (!range) return;
+
+    const stats = computeClusterStatsData(cfg);
+    const fromIdx = Math.max(0, Math.floor(range.from) - 1);
+    const toIdx = Math.min(stats.length - 1, Math.ceil(range.to) + 1);
+    if (toIdx < fromIdx) return;
+
+    const plotRightX = typeof chart.paneSize === "function"
+      ? chart.paneSize().width
+      : (rect.width - (chart.priceScale("right").width() || 62));
+
+    const labelColW = 64;
+    const topOffset = 22; // espacio para el HUD superior
+    const tableH = Math.max(40, rect.height - topOffset);
+    const rowH = tableH / rowsDef.length;
+
+    // Máximos visibles para normalizar intensidad del heatmap
+    let maxAskBid = 1, maxAbsDelta = 1, maxVol = 1, maxAbsCum = 1;
+    for (let i = fromIdx; i <= toIdx; i++) {
+      const s = stats[i];
+      if (s.ask > maxAskBid) maxAskBid = s.ask;
+      if (s.bid > maxAskBid) maxAskBid = s.bid;
+      if (Math.abs(s.delta) > maxAbsDelta) maxAbsDelta = Math.abs(s.delta);
+      if (s.vol > maxVol) maxVol = s.vol;
+      if (Math.abs(s.cumDelta) > maxAbsCum) maxAbsCum = Math.abs(s.cumDelta);
+    }
+
+    const spacing = plotRightX / Math.max(1, range.to - range.from);
+    const colW = Math.max(2, spacing * 0.92);
+    const showText = spacing >= 34 && rowH >= 13;
+    const buyCol = cfg.buyColor || "#089981";
+    const sellCol = cfg.sellColor || "#f23645";
+    const volCol = cfg.volColor || "#2962ff";
+
+    // Clip al área de celdas (excluyendo columna izquierda de etiquetas y escala derecha)
+    cctx.save();
+    cctx.beginPath();
+    cctx.rect(labelColW, topOffset, Math.max(0, plotRightX - labelColW), tableH);
+    cctx.clip();
+
+    for (let i = fromIdx; i <= toIdx; i++) {
+      const s = stats[i];
+      const xCenter = chartPointToX({ time: s.time, futureBars: 0 });
+      if (xCenter === null) continue;
+      const xLeft = xCenter - colW / 2;
+      const isHovered = i === state.csHoverIdx;
+
+      rowsDef.forEach((rDef, rIdx) => {
+        const yTop = topOffset + rIdx * rowH;
+        let bg = "transparent";
+        let txt = "";
+        let txtCol = "#e2e8f0";
+
+        if (rDef.key === "ask") {
+          const ratio = Math.min(1, s.ask / maxAskBid);
+          bg = hexToRgba(buyCol, 0.08 + ratio * 0.42);
+          txt = fmtCompact(s.ask, false);
+        } else if (rDef.key === "bid") {
+          const ratio = Math.min(1, s.bid / maxAskBid);
+          bg = hexToRgba(sellCol, 0.08 + ratio * 0.42);
+          txt = fmtCompact(s.bid, false);
+        } else if (rDef.key === "delta") {
+          const ratio = Math.min(1, Math.abs(s.delta) / maxAbsDelta);
+          const col = s.delta >= 0 ? buyCol : sellCol;
+          bg = hexToRgba(col, 0.14 + ratio * 0.56);
+          txt = fmtCompact(s.delta, true);
+          txtCol = "#ffffff";
+        } else if (rDef.key === "deltaPct") {
+          const ratio = Math.min(1, Math.abs(s.deltaPct) / 65);
+          const col = s.deltaPct >= 0 ? buyCol : sellCol;
+          bg = hexToRgba(col, 0.10 + ratio * 0.42);
+          txt = `${s.deltaPct >= 0 ? "+" : ""}${s.deltaPct.toFixed(1)}%`;
+        } else if (rDef.key === "vol") {
+          const ratio = Math.min(1, s.vol / maxVol);
+          bg = hexToRgba(volCol, 0.10 + ratio * 0.45);
+          txt = fmtCompact(s.vol, false);
+        } else if (rDef.key === "cumDelta") {
+          const ratio = Math.min(1, Math.abs(s.cumDelta) / maxAbsCum);
+          const col = s.cumDelta >= 0 ? buyCol : sellCol;
+          bg = hexToRgba(col, 0.12 + ratio * 0.38);
+          txt = fmtCompact(s.cumDelta, true);
+        }
+
+        cctx.fillStyle = bg;
+        cctx.fillRect(xLeft, yTop, colW, rowH);
+
+        if (cfg.showGrid !== false) {
+          cctx.strokeStyle = "rgba(34, 41, 56, 0.75)";
+          cctx.lineWidth = 0.8;
+          cctx.strokeRect(xLeft, yTop, colW, rowH);
+        }
+
+        if (isHovered) {
+          cctx.strokeStyle = "#ffffff";
+          cctx.lineWidth = 1;
+          cctx.strokeRect(xLeft + 0.5, yTop + 0.5, colW - 1, rowH - 1);
+        }
+
+        if (showText) {
+          cctx.fillStyle = txtCol;
+          cctx.font = rDef.key === "delta" ? "bold 10px monospace" : "10px monospace";
+          cctx.textAlign = "center";
+          cctx.textBaseline = "middle";
+          cctx.fillText(txt, xCenter, yTop + rowH / 2, colW - 4);
+        }
+      });
+    }
+    cctx.restore();
+
+    // Columna fija izquierda con nombres de filas (Ask, Bid, Delta...)
+    cctx.fillStyle = "#10141d";
+    cctx.fillRect(0, topOffset, labelColW, tableH);
+    cctx.strokeStyle = "#222938";
+    cctx.lineWidth = 1;
+    cctx.beginPath();
+    cctx.moveTo(labelColW, topOffset);
+    cctx.lineTo(labelColW, rect.height);
+    cctx.stroke();
+
+    rowsDef.forEach((rDef, rIdx) => {
+      const yTop = topOffset + rIdx * rowH;
+      cctx.strokeStyle = "rgba(34, 41, 56, 0.85)";
+      cctx.beginPath();
+      cctx.moveTo(0, yTop);
+      cctx.lineTo(plotRightX, yTop);
+      cctx.stroke();
+
+      cctx.fillStyle = "#cbd5e0";
+      cctx.font = "bold 10px monospace";
+      cctx.textAlign = "left";
+      cctx.textBaseline = "middle";
+      cctx.fillText(rDef.label, 8, yTop + rowH / 2);
+    });
+
+    // Columna derecha (alineada con escala de precios) con valores de la vela activa/hover
+    const activeStat = (state.csHoverIdx >= 0 && stats[state.csHoverIdx])
+      ? stats[state.csHoverIdx]
+      : stats[stats.length - 1];
+
+    if (activeStat) {
+      cctx.fillStyle = "#10141d";
+      cctx.fillRect(plotRightX, topOffset, rect.width - plotRightX, tableH);
+      cctx.strokeStyle = "#222938";
+      cctx.beginPath();
+      cctx.moveTo(plotRightX, topOffset);
+      cctx.lineTo(plotRightX, rect.height);
+      cctx.stroke();
+
+      rowsDef.forEach((rDef, rIdx) => {
+        const yTop = topOffset + rIdx * rowH;
+        let valTxt = "";
+        let col = "#d1d4dc";
+        if (rDef.key === "ask") { valTxt = fmtCompact(activeStat.ask); col = buyCol; }
+        else if (rDef.key === "bid") { valTxt = fmtCompact(activeStat.bid); col = sellCol; }
+        else if (rDef.key === "delta") { valTxt = fmtCompact(activeStat.delta, true); col = activeStat.delta >= 0 ? buyCol : sellCol; }
+        else if (rDef.key === "deltaPct") { valTxt = `${activeStat.deltaPct.toFixed(1)}%`; col = activeStat.deltaPct >= 0 ? buyCol : sellCol; }
+        else if (rDef.key === "vol") { valTxt = fmtCompact(activeStat.vol); }
+        else if (rDef.key === "cumDelta") { valTxt = fmtCompact(activeStat.cumDelta, true); col = activeStat.cumDelta >= 0 ? buyCol : sellCol; }
+
+        cctx.fillStyle = col;
+        cctx.font = "bold 9.5px monospace";
+        cctx.textAlign = "left";
+        cctx.textBaseline = "middle";
+        cctx.fillText(valTxt, plotRightX + 5, yTop + rowH / 2);
+      });
+
+      const hudEl = document.getElementById("csHudValues");
+      if (hudEl) {
+        const dCol = activeStat.delta >= 0 ? "#26a69a" : "#ef5350";
+        hudEl.innerHTML = `Ask: <b style="color:#26a69a">${fmtCompact(activeStat.ask)}</b> | Bid: <b style="color:#ef5350">${fmtCompact(activeStat.bid)}</b> | Delta: <b style="color:${dCol}">${fmtCompact(activeStat.delta, true)} (${activeStat.deltaPct.toFixed(1)}%)</b> | Vol: <b>${fmtCompact(activeStat.vol)}</b>`;
+      }
+    }
+    cctx.textBaseline = "alphabetic";
+  }
+
+  function openClusterStatModal(ind) {
+    const cfg = { ...DEFAULT_CS_CFG, ...ind };
+    const body = document.getElementById("objModalBody");
+    const modal = document.getElementById("objSettingsModal");
+    if (!body || !modal) return;
+
+    document.getElementById("objModalTitle").textContent = "Configurar Cluster Statistic (ATAS)";
+    body.innerHTML = `
+      <div class="menu-title">Filas visibles en la tabla</div>
+      <label class="checkbox-row"><input type="checkbox" id="csRowAsk" ${cfg.showAsk !== false ? "checked" : ""} /> Ask (Volumen Comprador Agresivo)</label>
+      <label class="checkbox-row"><input type="checkbox" id="csRowBid" ${cfg.showBid !== false ? "checked" : ""} /> Bid (Volumen Vendedor Agresivo)</label>
+      <label class="checkbox-row"><input type="checkbox" id="csRowDelta" ${cfg.showDelta !== false ? "checked" : ""} /> Delta (Ask - Bid)</label>
+      <label class="checkbox-row"><input type="checkbox" id="csRowDeltaPct" ${cfg.showDeltaPct !== false ? "checked" : ""} /> Delta % (Delta / Volumen)</label>
+      <label class="checkbox-row"><input type="checkbox" id="csRowVol" ${cfg.showVolume !== false ? "checked" : ""} /> Volume (Volumen Total)</label>
+      <label class="checkbox-row"><input type="checkbox" id="csRowCum" ${cfg.showCumDelta !== false ? "checked" : ""} /> Cum. Δ (Delta Acumulado)</label>
+      <hr />
+      <label class="checkbox-row"><input type="checkbox" id="csSessReset" ${cfg.sessionReset ? "checked" : ""} /> Reiniciar Cum. Δ por sesión</label>
+      <label>Período de reinicio
+        <select id="csSessPeriod">
+          <option value="D" ${cfg.sessionPeriod === "D" ? "selected" : ""}>Diario (D)</option>
+          <option value="W" ${cfg.sessionPeriod === "W" ? "selected" : ""}>Semanal (W)</option>
+          <option value="M" ${cfg.sessionPeriod === "M" ? "selected" : ""}>Mensual (M)</option>
+        </select>
+      </label>
+      <label>Color Compras / Delta + ${renderDualColorInput("csBuyCol", cfg.buyColor)}</label>
+      <label>Color Ventas / Delta - ${renderDualColorInput("csSellCol", cfg.sellColor)}</label>
+      <label>Color Heatmap Volumen ${renderDualColorInput("csVolCol", cfg.volColor)}</label>
+      <label class="checkbox-row"><input type="checkbox" id="csGrid" ${cfg.showGrid !== false ? "checked" : ""} /> Mostrar bordes de celdas</label>
+      ${renderTimeframeVisibilityHtml(cfg.visibleTimeframes, "csTfVis")}
+    `;
+    wireDualColorInputs(body);
+    wireTimeframeVisibilityControls(body, "csTfVis");
+    modal.classList.remove("hidden");
+
+    document.getElementById("btnSaveObjModal").onclick = () => {
+      ind.showAsk = document.getElementById("csRowAsk").checked;
+      ind.showBid = document.getElementById("csRowBid").checked;
+      ind.showDelta = document.getElementById("csRowDelta").checked;
+      ind.showDeltaPct = document.getElementById("csRowDeltaPct").checked;
+      ind.showVolume = document.getElementById("csRowVol").checked;
+      ind.showCumDelta = document.getElementById("csRowCum").checked;
+      ind.sessionReset = document.getElementById("csSessReset").checked;
+      ind.sessionPeriod = document.getElementById("csSessPeriod").value;
+      ind.buyColor = readDualColorValue("csBuyCol", "#089981");
+      ind.sellColor = readDualColorValue("csSellCol", "#f23645");
+      ind.volColor = readDualColorValue("csVolCol", "#2962ff");
+      ind.showGrid = document.getElementById("csGrid").checked;
+      ind.visibleTimeframes = readTimeframeVisibility(body, "csTfVis");
+      syncIndicatorSeries();
+      scheduleCloudSave();
+      modal.classList.add("hidden");
+    };
+  }
+
+  // Sincronización con el HUD de indicadores activos
+  if (typeof window.syncIndicatorSeries === "function") {
+    const origSyncIndCs = window.syncIndicatorSeries;
+    window.syncIndicatorSeries = function () {
+      origSyncIndCs();
+      const container = document.getElementById("activeIndicatorsHud");
+      const prof = typeof getCurrentProfile === "function" ? getCurrentProfile() : null;
+      if (!container || !prof || !Array.isArray(prof.indicators)) return;
+
+      prof.indicators.forEach(ind => {
+        if (ind.type === "CLUSTER_STAT") {
+          const badge = document.createElement("div");
+          badge.className = "ind-badge";
+          badge.innerHTML = `
+            <span class="ind-color-dot" style="background:${ind.buyColor || "#089981"}"></span>
+            <span style="opacity:${ind.visible === false ? 0.45 : 1}">Cluster Statistic</span>
+            <button class="toggle-vis" title="Mostrar / Ocultar">${ind.visible === false ? "🚫" : "👁"}</button>
+            <button class="edit-ind" title="Configurar Cluster Statistic">⚙</button>
+            <button class="del" title="Eliminar Cluster Statistic">✕</button>
+          `;
+          badge.querySelector(".toggle-vis").onclick = () => {
+            ind.visible = ind.visible === false;
+            syncIndicatorSeries();
+            scheduleCloudSave();
+          };
+          badge.querySelector(".edit-ind").onclick = () => openClusterStatModal(ind);
+          badge.querySelector(".del").onclick = () => {
+            prof.indicators = prof.indicators.filter(i => i.id !== ind.id);
+            syncIndicatorSeries();
+            scheduleCloudSave();
+          };
+          container.appendChild(badge);
+        }
+      });
+      syncClusterStatPane();
+    };
+  }
+
+  // Enganchar renderizado al loop de overlay
+  if (typeof window.renderOverlay === "function") {
+    const origRenderOverlayCs = window.renderOverlay;
+    window.renderOverlay = function () {
+      origRenderOverlayCs();
+      renderClusterStatPane();
+    };
+  }
+
+  // Sincronizar hover del crosshair con la columna correspondiente
+  chart.subscribeCrosshairMove(param => {
+    if (!param || !param.point || !state.candles.length) {
+      if (state.csHoverIdx !== -1) {
+        state.csHoverIdx = -1;
+        renderClusterStatPane();
+      }
+      return;
+    }
+    const logical = chart.timeScale().coordinateToLogical(param.point.x);
+    if (logical !== null) {
+      const idx = Math.max(0, Math.min(state.candles.length - 1, Math.round(logical)));
+      if (idx !== state.csHoverIdx) {
+        state.csHoverIdx = idx;
+        renderClusterStatPane();
+      }
+    }
+  });
+
+  // Botón en menú de indicadores
+  document.addEventListener("click", ev => {
+    const btn = ev.target && ev.target.closest ? ev.target.closest("#btnAddClusterStatInd") : null;
+    if (!btn) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+
+    const prof = getCurrentProfile();
+    let cs = prof.indicators.find(i => i.type === "CLUSTER_STAT");
+    if (!cs) {
+      cs = { id: "ind_cluster_stat", type: "CLUSTER_STAT", visible: true, ...JSON.parse(JSON.stringify(DEFAULT_CS_CFG)) };
+      prof.indicators.push(cs);
+    } else {
+      cs.visible = true;
+    }
+    syncIndicatorSeries();
+    scheduleCloudSave();
+    document.getElementById("indicatorsMenu")?.classList.add("hidden");
+  });
+
+  // Botones del HUD del panel inferior
+  document.getElementById("btnConfigCsPane")?.addEventListener("click", () => {
+    const cs = getCurrentProfile().indicators.find(i => i.type === "CLUSTER_STAT");
+    if (cs) openClusterStatModal(cs);
+  });
+
+  document.getElementById("btnCloseCsPane")?.addEventListener("click", () => {
+    const cs = getCurrentProfile().indicators.find(i => i.type === "CLUSTER_STAT");
+    if (cs) cs.visible = false;
+    syncIndicatorSeries();
+    scheduleCloudSave();
+  });
+
+  // Redimensionador vertical arrastrable
+  const resizer = document.getElementById("csResizer");
+  if (resizer) {
+    let dragging = false, startY = 0, startH = 155;
+    resizer.addEventListener("mousedown", e => {
+      dragging = true;
+      startY = e.clientY;
+      startH = state.csPaneHeight;
+      resizer.classList.add("dragging");
+      e.preventDefault();
+    });
+    window.addEventListener("mousemove", e => {
+      if (!dragging) return;
+      state.csPaneHeight = Math.max(105, Math.min(360, startH + (startY - e.clientY)));
+      localStorage.setItem("tv_cs_height", String(state.csPaneHeight));
+      syncClusterStatPane();
+    });
+    window.addEventListener("mouseup", () => {
+      if (dragging) {
+        dragging = false;
+        resizer.classList.remove("dragging");
+      }
+    });
+  }
+
+  syncIndicatorSeries();
 })();
