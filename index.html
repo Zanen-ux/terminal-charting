@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#131722" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Charting Pro" />
+  <title>Terminal Charting — Pro</title>
+  <link rel="stylesheet" href="style.css" />
+  <link rel="manifest" href="manifest.json" />
+  <link rel="apple-touch-icon" href="icon-192.png" />
+  <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
+</head>
+<body>
+  <!-- BARRA SUPERIOR -->
+  <header class="topbar">
+    <div class="topbar-left">
+      <button id="btnOpenSymbolSearch" class="symbol-trigger-btn" title="Buscar símbolo (Ctrl+K)">
+        <span class="search-icon">🔍</span>
+        <span id="topSymbolText">MU</span>
+      </button>
+
+      <div class="divider"></div>
+
+      <div class="timeframes" id="timeframeBar">
+        <button data-tf="1m">1m</button>
+        <button data-tf="5m">5m</button>
+        <button data-tf="15m">15m</button>
+        <button data-tf="30m">30m</button>
+        <button data-tf="1h">1h</button>
+        <button data-tf="4h" class="active">4h</button>
+        <button data-tf="1D">D</button>
+        <button data-tf="1W">S</button>
+        <button data-tf="1M">1M</button>
+        <button data-tf="1Y">1Y</button>
+      </div>
+
+      <div class="divider"></div>
+
+      <!-- SELECTOR TIPO DE GRÁFICO (VELAS / LÍNEA) -->
+      <div class="dropdown">
+        <button id="btnChartType" class="topbar-btn chart-type-btn" title="Tipo de gráfico">
+          <span id="chartTypeIcon">🕯️</span>
+          <span id="chartTypeLabel">Velas</span> ▾
+        </button>
+        <div id="chartTypeMenu" class="dropdown-menu hidden" style="width:210px;">
+          <div class="menu-title">Estilo de Gráfico</div>
+          <button class="menu-action" data-chart-type="candles">🕯️ Velas Japonesas</button>
+          <button class="menu-action" data-chart-type="line">📈 Línea (Cierre)</button>
+          <div class="menu-sep"></div>
+          <button id="btnLineStyleSettings" class="menu-action">⚙ Configurar Línea</button>
+        </div>
+      </div>
+
+      <div class="divider"></div>
+
+      <!-- MENÚ INDICADORES -->
+      <div class="dropdown">
+        <button id="btnIndicators" class="topbar-btn">Indicadores ▾</button>
+        <div id="indicatorsMenu" class="dropdown-menu hidden" style="width:295px;">
+          <div class="menu-title">Order Flow (Crypto &amp; Acciones/Futuros)</div>
+          <button id="btnAddCvdInd" class="menu-action">+ CVD (Cumulative Volume Delta)</button>
+          <button id="btnAddFootprintInd" class="menu-action">+ Footprint (Bid × Ask + Imbalances)</button>
+	  <button id="btnAddBigTradesInd" class="menu-action">+ Big Trades (Burbujas Institucionales)	</button>
+          <div class="menu-sep"></div>
+          <div class="menu-title">Perfil de Volumen y Market Profile</div>
+          <button id="btnAddSvpInd" class="menu-action">+ Perfil de Volumen de Sesión (SVP)</button>
+          <button id="btnAddTpoInd" class="menu-action">+ TPO / Market Profile + Imbalances</button>
+          <div class="menu-sep"></div>
+          <div class="menu-title">Volumen</div>
+          <button id="btnAddVolumeInd" class="menu-action">+ Volumen + Media Móvil</button>
+          <div class="menu-sep"></div>
+          <div class="menu-title">Medias Móviles (Grupo Único)</div>
+          <button id="btnOpenMaGroup" class="menu-action">⚙ Configurar / Agregar Medias Móviles</button>
+          <button class="menu-action" data-quick-ma="EMA" data-period="20" data-color="#ffffff">+ Añadir EMA 20 (Blanca)</button>
+          <button class="menu-action" data-quick-ma="SMA" data-period="30" data-color="#2962ff">+ Añadir SMA 30 (Azul)</button>
+          <button class="menu-action" data-quick-ma="EMA" data-period="150" data-color="#fdd835">+ Añadir EMA 150 (Amarilla)</button>
+          <button class="menu-action" data-quick-ma="EMA" data-period="200" data-color="#ff9800">+ Añadir EMA 200 (Naranja)</button>
+        </div>
+      </div>
+
+      <button id="btnAlertsManager" class="topbar-btn alert-top-btn" title="Administrar Alertas de Precio (Alt+A)">
+        🔔 Alertas <span id="activeAlertsBadge" class="alert-count-pill hidden">0</span>
+      </button>
+      <button id="btnFrvpSettings" class="topbar-btn" title="Configuración por defecto FRVP">⚙ FRVP</button>
+      <button id="btnThemeSettings" class="topbar-btn" title="Colores de velas y fondo">🎨 Tema</button>
+    </div>
+
+    <div class="topbar-center">
+      <span id="statusBadge" class="status-badge">Listo</span>
+    </div>
+
+    <div class="topbar-right">
+      <div class="profile-switcher">
+        <span class="profile-label">Perfil:</span>
+        <select id="profileSelect">
+          <option value="perfil_1">Santiago</option>
+          <option value="perfil_2">Matias</option>
+        </select>
+      </div>
+
+      <button id="btnSyncNow" class="topbar-btn" title="Sincronizar con GitHub Gist">☁ Guardar</button>
+      <button id="btnApiSettings" class="topbar-btn" title="Configurar APIs (Alpaca / GitHub)">🔑 APIs</button>
+    </div>
+  </header>
+
+  <!-- CONTENEDOR PRINCIPAL -->
+  <div class="workspace">
+    <!-- BARRA IZQUIERDA DE DIBUJO -->
+    <aside class="toolbar-left">
+      <button class="tool-btn active" data-tool="cursor" title="Cursor / Seleccionar (Esc)">
+        <svg viewBox="0 0 24 24"><path d="M5 3l14 9-6 1.5-2.5 6z"/></svg>
+      </button>
+      <button class="tool-btn" data-tool="hline" title="Línea Horizontal">
+        <svg viewBox="0 0 24 24"><line x1="3" y1="12" x2="21" y2="12"/><circle cx="12" cy="12" r="2.2"/></svg>
+      </button>
+      <button class="tool-btn" data-tool="trendline" title="Línea de Tendencia">
+        <svg viewBox="0 0 24 24"><line x1="4" y1="19" x2="20" y2="5"/><circle cx="4" cy="19" r="2"/><circle cx="20" cy="5" r="2"/></svg>
+      </button>
+      <button class="tool-btn" data-tool="rect" title="Rectángulo / Zona">
+        <svg viewBox="0 0 24 24"><rect x="4" y="6" width="16" height="12" rx="1"/><circle cx="4" cy="6" r="1.8"/><circle cx="20" cy="18" r="1.8"/></svg>
+      </button>
+      <button class="tool-btn" data-tool="fib" title="Retroceso de Fibonacci">
+        <svg viewBox="0 0 24 24">
+          <line x1="3" y1="5" x2="21" y2="5"/>
+          <line x1="3" y1="10" x2="21" y2="10" stroke-dasharray="2 2"/>
+          <line x1="3" y1="14" x2="21" y2="14" stroke-dasharray="2 2"/>
+          <line x1="3" y1="19" x2="21" y2="19"/>
+        </svg>
+      </button>
+      <button class="tool-btn" data-tool="long" title="Posición Larga (Long)">
+        <svg viewBox="0 0 24 24">
+          <rect x="5" y="4" width="14" height="8" stroke="#089981"/>
+          <rect x="5" y="12" width="14" height="7" stroke="#f23645"/>
+          <line x1="4" y1="12" x2="20" y2="12"/>
+        </svg>
+      </button>
+      <button class="tool-btn" data-tool="short" title="Posición Corta (Short)">
+        <svg viewBox="0 0 24 24">
+          <rect x="5" y="4" width="14" height="7" stroke="#f23645"/>
+          <rect x="5" y="11" width="14" height="8" stroke="#089981"/>
+          <line x1="4" y1="11" x2="20" y2="11"/>
+        </svg>
+      </button>
+      <button class="tool-btn" data-tool="frvp" title="Perfil de Volumen con Rango Fijo (FRVP Alta Precisión)">
+        <svg viewBox="0 0 24 24">
+          <line x1="4" y1="3" x2="4" y2="21"/>
+          <rect x="5" y="5" width="7" height="2.2"/>
+          <rect x="5" y="9" width="14" height="2.2" fill="#f23645" stroke="none"/>
+          <rect x="5" y="13" width="10" height="2.2"/>
+          <rect x="5" y="17" width="5" height="2.2"/>
+        </svg>
+      </button>
+      <button class="tool-btn" data-tool="avwap" title="Anchored VWAP (Dibujo anclado a vela)">
+        <svg viewBox="0 0 24 24">
+          <circle cx="5" cy="17" r="2.4" fill="currentColor"/>
+          <path d="M7 16 Q12 11 15 12 T21 6"/>
+        </svg>
+      </button>
+      <button class="tool-btn" data-tool="measure" title="Regla de Medición">
+        <svg viewBox="0 0 24 24">
+          <path d="M3 17L17 3l4 4L7 21z"/>
+          <line x1="9" y1="11" x2="11" y2="13"/>
+          <line x1="12" y1="8" x2="14" y2="10"/>
+        </svg>
+      </button>
+
+      <div class="tool-sep"></div>
+
+      <button id="btnMagnet" class="tool-btn" title="Imán a velas OHLC (o mantené Ctrl presionado)">
+        <svg viewBox="0 0 24 24">
+          <path d="M6 3v7a6 6 0 0 0 12 0V3h-4v7a2 2 0 0 1-4 0V3H6z"/>
+          <line x1="6" y1="6" x2="10" y2="6"/>
+          <line x1="14" y1="6" x2="18" y2="6"/>
+        </svg>
+      </button>
+
+      <div class="tool-sep"></div>
+
+      <button id="btnUndoDraw" class="tool-btn" title="Deshacer último dibujo">
+        <svg viewBox="0 0 24 24"><path d="M9 14L4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-3"/></svg>
+      </button>
+      <button id="btnClearDraws" class="tool-btn danger" title="Borrar todos los dibujos de este activo">
+        <svg viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/></svg>
+      </button>
+    </aside>
+
+    <!-- ÁREA DEL GRÁFICO -->
+    <main class="chart-area">
+      <div id="mainChartWrapper" class="main-chart-wrapper">
+        <div class="chart-hud">
+          <div class="hud-main-row">
+            <span id="hudSymbol" class="hud-symbol">MU</span>
+            <span id="hudTf" class="hud-tf">4h</span>
+            <span id="hudFeed" class="hud-feed">SIP + IEX (ETH)</span>
+            <span class="hud-log-tag">LOG</span>
+            <span id="hudOhlc" class="hud-ohlc"></span>
+          </div>
+          <div id="activeIndicatorsHud" class="hud-indicators"></div>
+        </div>
+
+        <!-- MENÚ CONTEXTUAL CLIC DERECHO SOBRE EL GRÁFICO -->
+        <div id="chartContextMenu" class="chart-context-menu hidden">
+          <button id="ctxAddAlertBtn" class="ctx-item">
+            <span>🔔 Añadir alerta en <strong id="ctxAlertPriceLabel">0.00</strong></span>
+            <span class="ctx-shortcut">Alt+A</span>
+          </button>
+          <button id="ctxAddHlineBtn" class="ctx-item">
+            <span>➖ Línea horizontal en este nivel</span>
+          </button>
+          <div class="ctx-sep"></div>
+          <button id="ctxOpenAlertsBtn" class="ctx-item">
+            <span>📋 Ver todas las alertas</span>
+          </button>
+          <button id="ctxCenterChartBtn" class="ctx-item">
+            <span>⌖ Centrar gráfico</span>
+          </button>
+        </div>
+
+        <!-- CONTENEDOR DE NOTIFICACIONES DE ALERTAS DISPARADAS -->
+        <div id="alertToastContainer" class="alert-toast-container"></div>
+
+        <!-- BARRA FLOTANTE PARA EL DIBUJO SELECCIONADO -->
+        <div id="floatingObjBar" class="floating-obj-bar hidden">
+          <span id="selectedObjTitle" class="obj-title">Objeto</span>
+          <button id="btnAlertSelectedObj" class="hidden" title="Crear alerta en este nivel">🔔 Alerta</button>
+          <button id="btnEditSelectedObj" title="Configurar / Presets">⚙ Configurar</button>
+          <button id="btnDeleteSelectedObj" class="danger" title="Eliminar objeto (Supr)">🗑 Eliminar</button>
+        </div>
+
+        <div id="drawHint" class="draw-hint hidden"></div>
+        <div id="magnetIndicator" class="magnet-pill hidden">🧲 Imán activo (Ctrl)</div>
+
+        <!-- BOTÓN CENTRAL INFERIOR PARA CENTRAR EL GRÁFICO -->
+        <button id="btnCenterChart" class="center-chart-btn" title="Centrar y autoescalar gráfico">
+          ⌖ Centrar gráfico
+        </button>
+
+        <div id="chartContainer"></div>
+        <canvas id="overlayCanvas"></canvas>
+      </div>
+
+      <!-- SUB-PANEL INFERIOR: CUMULATIVE VOLUME DELTA (CVD) -->
+      <div id="cvdPaneWrapper" class="cvd-pane-wrapper hidden">
+        <div id="cvdResizer" class="cvd-resizer" title="Arrastrar para redimensionar panel CVD"></div>
+        <div class="cvd-hud">
+          <span class="cvd-dot"></span>
+          <span id="cvdHudTitle" class="cvd-title">CVD (Continuo)</span>
+          <span id="cvdHudValues" class="cvd-values">CVD: -- | Delta: --</span>
+          <button id="btnConfigCvdPane" class="cvd-mini-btn" title="Configurar CVD">⚙</button>
+          <button id="btnCloseCvdPane" class="cvd-mini-btn danger" title="Ocultar / Eliminar CVD">✕</button>
+        </div>
+        <canvas id="cvdCanvas"></canvas>
+      </div>
+    </main>
+
+    <!-- PANEL DERECHO: WATCHLISTS POR CATEGORÍA -->
+    <aside class="watchlist-panel">
+      <div class="wl-header">
+        <div class="wl-title-row">
+          <span class="wl-heart">♥</span>
+          <span id="wlActiveName" class="wl-cat-name">ETFS</span>
+          <div class="wl-actions">
+            <button id="btnAddSymbolWl" title="Agregar ticker a esta lista">+</button>
+            <button id="btnRefreshWl" title="Actualizar variaciones">↻</button>
+          </div>
+        </div>
+
+        <div class="wl-pills" id="wlCategoryPills">
+          <button class="pill active" data-cat="ETFS" style="--pill-bg:#9b2c2c; --pill-bd:#e53e3e;" title="ETFS">E</button>
+          <button class="pill" data-cat="CRYPTO" style="--pill-bg:#9c6b19; --pill-bd:#ecc94b;" title="CRYPTO">C</button>
+          <button class="pill" data-cat="Commodities" style="--pill-bg:#276749; --pill-bd:#48bb78;" title="Commodities">M</button>
+          <button class="pill" data-cat="IA" style="--pill-bg:#975a16; --pill-bd:#f6ad55;" title="IA">I</button>
+          <button class="pill" data-cat="BLUECHIPS" style="--pill-bg:#1a5682; --pill-bd:#4299e1;" title="BLUECHIPS">B</button>
+        </div>
+      </div>
+
+      <div class="wl-cols">
+        <span>Symbol</span>
+        <button id="btnSortWlChng" class="wl-sort-btn" title="Ordenar por variación %">
+          Chng (%) <span id="wlSortArrow">⇅</span>
+        </button>
+      </div>
+
+      <div id="watchlistItems" class="wl-list"></div>
+    </aside>
+  </div>
+
+  <!-- MODAL GESTOR DE ALERTAS -->
+  <div id="alertsModal" class="modal hidden">
+    <div class="modal-card wide-modal">
+      <div class="modal-header">
+        <h3>🔔 Alertas de Precio</h3>
+        <button class="close-modal" data-close="alertsModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="alert-create-box">
+          <div class="menu-title">Nueva Alerta</div>
+          <div class="alert-form-grid">
+            <label>Símbolo
+              <input type="text" id="inpAlertSymbol" placeholder="MU" />
+            </label>
+            <label>Condición
+              <select id="selAlertCond">
+                <option value="cross">Cruza (Arriba o Abajo)</option>
+                <option value="above">Cruza hacia arriba (≥)</option>
+                <option value="below">Cruza hacia abajo (≤)</option>
+              </select>
+            </label>
+            <label>Precio Objetivo
+              <input type="number" step="0.0001" id="inpAlertPrice" placeholder="0.00" />
+            </label>
+            <label>Frecuencia
+              <select id="selAlertFreq">
+                <option value="once">Una sola vez</option>
+                <option value="every">Cada vez que cruce</option>
+              </select>
+            </label>
+          </div>
+          <label>Nota / Mensaje (opcional)
+            <input type="text" id="inpAlertNote" placeholder="Ej: Zona POC H4 / Soporte diario..." />
+          </label>
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-top:4px;">
+            <button type="button" id="btnTestAlertSound" class="btn-secondary">🔊 Probar sonido</button>
+            <button type="button" id="btnCreateAlert" class="btn-primary">+ Crear Alerta</button>
+          </div>
+        </div>
+
+        <hr />
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <div class="menu-title">Alertas Guardadas</div>
+          <label class="checkbox-row" style="font-size:11px; color:var(--text-muted);">
+            <input type="checkbox" id="chkFilterCurrentSymbol" /> Solo activo actual
+          </label>
+        </div>
+        <div id="alertsListContainer" class="alerts-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL BUSCADOR DE SÍMBOLOS ESTILO TRADINGVIEW -->
+  <div id="symbolSearchModal" class="modal hidden">
+    <div class="tv-search-card">
+      <div class="tv-search-top">
+        <span class="tv-search-icon">🔍</span>
+        <input type="text" id="tvSearchInput" placeholder="Buscar símbolo o empresa (ej. SBUX, NVDA, BTCUSDT)..." autocomplete="off" />
+        <button id="btnClearTvSearch" class="tv-clear-btn">Borrar</button>
+        <button class="close-modal tv-close-btn" data-close="symbolSearchModal">✕</button>
+      </div>
+      <div class="tv-search-tabs" id="tvSearchTabs">
+        <button class="tv-tab active" data-filter="Todos">Todos</button>
+        <button class="tv-tab" data-filter="Acciones">Acciones</button>
+        <button class="tv-tab" data-filter="Fondos">Fondos</button>
+        <button class="tv-tab" data-filter="Futuros">Futuros</button>
+        <button class="tv-tab" data-filter="Cripto">Cripto</button>
+        <button class="tv-tab" data-filter="Índices">Índices</button>
+      </div>
+      <div id="tvSearchResults" class="tv-search-results"></div>
+    </div>
+  </div>
+
+  <!-- MODAL APARIENCIA / TEMA Y COLORES DE VELAS CON INPUT HEX -->
+  <div id="themeModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Apariencia del Gráfico y Velas</h3>
+        <button class="close-modal" data-close="themeModal">✕</button>
+      </div>
+      <div id="themeModalBody" class="modal-body"></div>
+      <div class="modal-footer">
+        <button id="btnResetTheme" class="btn-secondary">Restaurar Default</button>
+        <button id="btnSaveTheme" class="btn-primary">Aplicar Tema</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL CONFIGURACIÓN APIs Y GIST -->
+  <div id="apiModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Conexión de Datos y Perfiles (LocalStorage)</h3>
+        <button class="close-modal" data-close="apiModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-note">Tus claves se guardan únicamente en este navegador y nunca se suben al código.</p>
+        <label>Alpaca API Key ID (Feed SIP + IEX)
+          <input type="text" id="inpAlpacaKey" placeholder="PK..." />
+        </label>
+        <label>Alpaca Secret Key
+          <input type="password" id="inpAlpacaSecret" placeholder="••••••••••••" />
+        </label>
+        <hr />
+        <label>GitHub Gist ID (terminal_data.json)
+          <input type="text" id="inpGistId" placeholder="ej. 8f9a7b6c5d4e3f2a1b0c..." />
+        </label>
+        <label>GitHub Personal Access Token (permiso: gist)
+          <input type="password" id="inpGithubToken" placeholder="ghp_..." />
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button id="btnSeedGist" class="btn-secondary">Inicializar Perfiles en Gist</button>
+        <button id="btnSaveApis" class="btn-primary">Guardar y Conectar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL AJUSTES POR DEFECTO FRVP -->
+  <div id="frvpModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>FRVP — Configuración por Defecto</h3>
+        <button class="close-modal" data-close="frvpModal">✕</button>
+      </div>
+      <div id="frvpModalBody" class="modal-body"></div>
+      <div class="modal-footer">
+        <button id="btnSaveFrvp" class="btn-primary">Guardar Default</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL DINÁMICO PARA CONFIGURAR CADA DIBUJO, PRESETS E INDICADORES -->
+  <div id="objSettingsModal" class="modal hidden">
+    <div class="modal-card wide-modal">
+      <div class="modal-header">
+        <h3 id="objModalTitle">Configurar</h3>
+        <button class="close-modal" data-close="objSettingsModal">✕</button>
+      </div>
+      <div id="objModalBody" class="modal-body"></div>
+      <div class="modal-footer">
+        <button id="btnSaveObjModal" class="btn-primary">Aplicar Cambios</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
