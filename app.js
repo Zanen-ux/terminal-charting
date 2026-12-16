@@ -6114,7 +6114,7 @@ document.querySelectorAll("[data-close]").forEach(btn => {
 // ============================================================================
 // Cambiar este valor cada vez que se modifique research.js: obliga al navegador a
 // descargar la versión nueva en lugar de usar la guardada.
-const RESEARCH_SCRIPT_VERSION = "2026-12-16c";
+const RESEARCH_SCRIPT_VERSION = "2026-12-16d";
 let researchScriptPromise = null;
 
 function loadResearchModule() {

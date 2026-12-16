@@ -221,6 +221,12 @@
         }
       }
     }
+    // Dos FVG seguidos pueden apuntar al mismo Order Block: se deja una sola copia.
+    const seen = new Set();
+    for (let k = obs.length - 1; k >= 0; k--) {
+      const id = `${obs[k].dir}|${obs[k].time}`;
+      if (seen.has(id)) obs.splice(k, 1); else seen.add(id);
+    }
     const dist = z => Math.min(Math.abs(price - z.bottom), Math.abs(price - z.top));
     const near = (list, n) => list.sort((x, y) => dist(x) - dist(y)).slice(0, n);
     const lbl = z => timeLabel(z.time, type, intraday);
