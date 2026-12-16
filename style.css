@@ -1048,7 +1048,7 @@ body {
 .cvd-pane-wrapper {
   position: relative;
   height: 175px;
-  min-height: 100px;
+  min-height: 60px;
   max-height: 460px;
   width: 100%;
   background: var(--bg-main);
@@ -1291,8 +1291,30 @@ body.wl-hidden .watchlist-panel { display: none; }
   .hud-toggle-btn { font-size: 11px; padding: 3px 8px; }
 
   /* Sub-paneles (CVD, Derivados, Cluster) más bajos para que el precio siga visible */
-  .cvd-pane-wrapper { max-height: 22dvh !important; min-height: 78px !important; }
-  .cvd-resizer { display: none; }
+  .cvd-pane-wrapper { max-height: 50dvh !important; min-height: 60px !important; }
+  /* Manija táctil para achicar/agrandar el sub-panel: arrastrar hacia arriba o abajo */
+  .cvd-resizer {
+    left: 32%;
+    right: 32%;
+    height: 18px;
+    top: 0;
+    z-index: 30;
+    touch-action: none;
+    background: transparent !important;
+  }
+  .cvd-resizer::after {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: 2px;
+    width: 48px;
+    height: 5px;
+    margin-left: -24px;
+    border-radius: 3px;
+    background: #8a94a6;
+    box-shadow: 0 0 0 2px rgba(11, 14, 20, 0.9);
+  }
+  .cvd-resizer.dragging::after { background: #4299e1; }
   .cvd-hud { font-size: 10px; flex-wrap: wrap; }
   .cvd-values { font-size: 9.5px; }
 

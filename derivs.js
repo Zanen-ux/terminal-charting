@@ -236,7 +236,7 @@
     const show = isActive(ind) && isCrypto();
     const wasHidden = wrapper.classList.contains("hidden");
     wrapper.classList.toggle("hidden", !show);
-    if (show) wrapper.style.height = `${Math.max(100, Math.min(360, state.derivsPaneHeight))}px`;
+    if (show) wrapper.style.height = `${Math.max(60, Math.min(360, state.derivsPaneHeight))}px`;
     if (wasHidden === show || show) {
       const cRect = chartContainer.getBoundingClientRect();
       if (cRect.width > 0 && cRect.height > 0) chart.resize(cRect.width, cRect.height);
@@ -530,7 +530,7 @@
     });
     window.addEventListener("mousemove", e => {
       if (!dragging) return;
-      state.derivsPaneHeight = Math.max(100, Math.min(360, startH + (startY - e.clientY)));
+      state.derivsPaneHeight = Math.max(60, Math.min(360, startH + (startY - e.clientY)));
       localStorage.setItem("tv_derivs_height", String(state.derivsPaneHeight));
       syncPane();
     });

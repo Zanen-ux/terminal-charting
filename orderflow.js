@@ -360,7 +360,7 @@
     const cvd = getActiveCvd();
     if (cvd) {
       wrapper.classList.remove("hidden");
-      wrapper.style.height = `${Math.max(100, Math.min(420, state.cvdPaneHeight))}px`;
+      wrapper.style.height = `${Math.max(60, Math.min(420, state.cvdPaneHeight))}px`;
       const titleEl = document.getElementById("cvdHudTitle");
       if (titleEl) {
         titleEl.textContent = cvd.mode === "session"
@@ -1033,7 +1033,7 @@
     });
     window.addEventListener("mousemove", e => {
       if (!dragging) return;
-      state.cvdPaneHeight = Math.max(100, Math.min(420, startH + (startY - e.clientY)));
+      state.cvdPaneHeight = Math.max(60, Math.min(420, startH + (startY - e.clientY)));
       localStorage.setItem("tv_cvd_height", String(state.cvdPaneHeight));
       syncCvdPane();
     });
@@ -1512,7 +1512,7 @@
     const cs = getActiveClusterStat();
     if (cs) {
       wrapper.classList.remove("hidden");
-      wrapper.style.height = `${Math.max(105, Math.min(360, state.csPaneHeight))}px`;
+      wrapper.style.height = `${Math.max(60, Math.min(360, state.csPaneHeight))}px`;
     } else {
       wrapper.classList.add("hidden");
     }
@@ -1892,7 +1892,7 @@
     });
     window.addEventListener("mousemove", e => {
       if (!dragging) return;
-      state.csPaneHeight = Math.max(105, Math.min(360, startH + (startY - e.clientY)));
+      state.csPaneHeight = Math.max(60, Math.min(360, startH + (startY - e.clientY)));
       localStorage.setItem("tv_cs_height", String(state.csPaneHeight));
       syncClusterStatPane();
     });

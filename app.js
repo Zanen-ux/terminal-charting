@@ -4736,6 +4736,75 @@ window.addEventListener("mouseup", () => {
   }
 }, { capture: true });
 
+// ---------------------------------------------------------------------------
+// SOPORTE TÁCTIL (celular / tablet)
+// El dedo es menos preciso que el mouse: la selección busca alrededor del toque,
+// y al tocar una manija de un dibujo seleccionado se arrastra el dibujo en vez
+// de mover el gráfico. Las manijas de los sub-paneles también responden al dedo.
+// ---------------------------------------------------------------------------
+let lastTouchAt = 0;
+const TOUCH_OFFSETS = [[0, 0], [0, -8], [0, 8], [-8, 0], [8, 0], [0, -16], [0, 16], [-14, -10], [14, -10], [-14, 10], [14, 10], [-20, 0], [20, 0]];
+function isRecentTouch() { return Date.now() - lastTouchAt < 900; }
+function fuzzyTouchHit(fn, x, y) {
+  for (const [dx, dy] of TOUCH_OFFSETS) {
+    const hit = fn(x + dx, y + dy);
+    if (hit) return hit;
+  }
+  return null;
+}
+function fireMouse(target, type, t) {
+  target.dispatchEvent(new MouseEvent(type, { clientX: t.clientX, clientY: t.clientY, button: 0, buttons: type === "mouseup" ? 0 : 1, bubbles: true, cancelable: true }));
+}
+
+chartContainer.addEventListener("touchstart", e => {
+  lastTouchAt = Date.now();
+  if (e.touches.length !== 1 || state.activeTool !== "cursor" || !state.selectedDrawingId) return;
+  const t = e.touches[0];
+  const rect = chartContainer.getBoundingClientRect();
+  const hit = fuzzyTouchHit(findHandleAt, t.clientX - rect.left, t.clientY - rect.top);
+  if (!hit) return; // sin manija: el dedo mueve el gráfico como siempre
+  e.preventDefault();
+  e.stopPropagation();
+  state.draggingState = hit;
+  chart.applyOptions({ handleScroll: false, handleScale: false });
+}, { capture: true, passive: false });
+
+window.addEventListener("touchmove", e => {
+  if (!state.draggingState || e.touches.length !== 1) return;
+  e.preventDefault();
+  e.stopPropagation();
+  fireMouse(window, "mousemove", e.touches[0]);
+}, { capture: true, passive: false });
+
+window.addEventListener("touchend", e => {
+  if (!state.draggingState) return;
+  e.stopPropagation();
+  fireMouse(window, "mouseup", e.changedTouches[0]);
+}, { capture: true });
+
+// Manijas de CVD / Derivados / Cluster: el dedo genera los mismos eventos que el mouse.
+document.querySelectorAll(".cvd-resizer").forEach(handle => {
+  let active = false;
+  handle.addEventListener("touchstart", e => {
+    if (e.touches.length !== 1) return;
+    active = true;
+    e.preventDefault();
+    fireMouse(handle, "mousedown", e.touches[0]);
+  }, { passive: false });
+  window.addEventListener("touchmove", e => {
+    if (!active) return;
+    e.preventDefault();
+    fireMouse(window, "mousemove", e.touches[0]);
+  }, { passive: false });
+  const end = e => {
+    if (!active) return;
+    active = false;
+    fireMouse(window, "mouseup", e.changedTouches[0]);
+  };
+  window.addEventListener("touchend", end);
+  window.addEventListener("touchcancel", end);
+});
+
 // ============================================================================
 // 17. EVENTOS DEL GRÁFICO Y TECLADO
 // ============================================================================
@@ -4781,7 +4850,9 @@ chart.subscribeClick(param => {
   }
 
   if (state.activeTool === "cursor") {
-    const hit = hitTestDrawing(param.point.x, param.point.y);
+    const hit = isRecentTouch()
+      ? fuzzyTouchHit(hitTestDrawing, param.point.x, param.point.y)
+      : hitTestDrawing(param.point.x, param.point.y);
     selectDrawing(hit ? hit.id : null);
     return;
   }
@@ -6644,7 +6715,7 @@ var LAZY_MODULES = {
   gex:       { file: "gex.js",       global: "Gex",       version: "2026-12-16c", types: ["GEX", "EXPECTED_MOVE"] },
   crt:       { file: "crt.js",       global: "CrtModule", version: "2026-12-16",  types: ["CRT"] },
   keyLevels: { file: "keylevels.js", global: "KeyLevels", version: "2026-12-16",  types: ["KEY_LEVELS"] },
-  derivs:    { file: "derivs.js",    global: "Derivs",    version: "2026-12-16b",  types: ["DERIVS"] }
+  derivs:    { file: "derivs.js",    global: "Derivs",    version: "2026-12-16c",  types: ["DERIVS"] }
 };
 var GEX_SCRIPT_VERSION = LAZY_MODULES.gex.version;   // compatibilidad con notas anteriores
 
