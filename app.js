@@ -7346,11 +7346,18 @@ var LAZY_MODULES = {
   keyLevels: { file: "keylevels.js", global: "KeyLevels", version: "2026-12-16",  types: ["KEY_LEVELS"] },
   derivs:    { file: "derivs.js",    global: "Derivs",    version: "2026-12-16c",  types: ["DERIVS"] },
   // Earnings ("E" en el gráfico, analistas, calendario): se carga si hay clave de Finnhub o FMP.
-  earnings:  { file: "earnings.js",  global: "Earnings",  version: "2026-12-16b",  types: [] }
+  earnings:  { file: "earnings.js",  global: "Earnings",  version: "2026-12-16b",  types: [] },
+  insiders:  { file: "insiders.js",  global: "Insiders",  version: "2026-12-16b",  types: [] }
 };
 setTimeout(() => {
   if (state.apis.finnhubKey || state.apis.fmpKey) loadLazyModule("earnings").catch(err => console.warn(err));
-}, 1500);
+  // Marcas «I» de insiders en el gráfico (activadas salvo que se apaguen en el panel).
+  if (localStorage.getItem("tv_ins_markers") !== "off") loadLazyModule("insiders").catch(err => console.warn(err));
+}, 1800);
+document.getElementById("btnOpenInsiders")?.addEventListener("click", async () => {
+  try { const mod = await loadLazyModule("insiders"); mod.open(); }
+  catch (err) { setStatus(`Insiders/Fondos: ${err.message}`, "warn"); }
+});
 document.getElementById("btnOpenEarnings")?.addEventListener("click", async () => {
   try {
     const mod = await loadLazyModule("earnings");
