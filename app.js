@@ -6262,6 +6262,292 @@ async function refreshWatchlistChangesNow() {
 }
 
 // ============================================================================
+// 21b. FICHA DEL SÍMBOLO EN PANTALLA (debajo de la watchlist, estilo TradingView)
+// Precio en vivo (última vela del gráfico), variación del día, estado del mercado,
+// pre/post-market, volumen del día vs. promedio de 30 días y última noticia.
+// Datos: Binance (cripto) y Alpaca (acciones: snapshot IEX + SIP demorado,
+// velas diarias y noticias). Se renuevan cada 60 s; el precio, cada segundo.
+// ============================================================================
+const SYM_DETAIL_REFRESH_MS = 60000;
+const symDetail = { sym: null, data: null, loading: false, at: 0, token: 0 };
+const symNameCache = JSON.parse(localStorage.getItem("tv_sym_names") || "{}");
+
+function fmtPriceDetail(p) {
+  if (p === null || p === undefined || !isFinite(p)) return "--";
+  const a = Math.abs(p);
+  const dec = a >= 1000 ? 2 : a >= 1 ? 2 : a >= 0.01 ? 4 : 8;
+  return p.toLocaleString("es-AR", { minimumFractionDigits: dec, maximumFractionDigits: dec });
+}
+function fmtVolDetail(v) {
+  if (!v || !isFinite(v)) return "--";
+  const a = Math.abs(v);
+  if (a >= 1e9) return `${(v / 1e9).toFixed(2)} B`;
+  if (a >= 1e6) return `${(v / 1e6).toFixed(2)} M`;
+  if (a >= 1e3) return `${(v / 1e3).toFixed(2)} K`;
+  return v.toFixed(0);
+}
+function fmtAgo(iso) {
+  const mins = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 60000));
+  if (mins < 60) return `hace ${mins} min`;
+  const h = Math.round(mins / 60);
+  if (h < 48) return `hace ${h} h`;
+  return `hace ${Math.round(h / 24)} días`;
+}
+function escapeHtmlText(s) {
+  return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+// Estado del mercado de acciones según la hora de Nueva York.
+function getStockSessionInfo() {
+  const ny = getNyLocalParts(Math.floor(Date.now() / 1000));
+  const mins = ny.hour * 60 + ny.minute;
+  const wd = new Date(Date.UTC(ny.year, ny.month - 1, ny.day)).getUTCDay();
+  if (wd === 0 || wd === 6) return { key: "closed", label: "Mercado cerrado", ext: "POST" };
+  if (mins >= 240 && mins < 570) return { key: "pre", label: "Pre-market", ext: "PRE" };
+  if (mins >= 570 && mins < 960) return { key: "open", label: "Mercado abierto", ext: "" };
+  if (mins >= 960 && mins < 1200) return { key: "post", label: "After-hours", ext: "POST" };
+  return { key: "closed", label: "Mercado cerrado", ext: mins < 240 ? "PRE" : "POST" };
+}
+
+async function getSymbolMeta(sym, route) {
+  const cat = SYMBOL_CATALOG.find(s => s.symbol === sym) || SYMBOL_CATALOG.find(s => s.symbol === route.query);
+  if (cat) return { name: cat.name, exchange: cat.exchange, tag: cat.tag, color: cat.color };
+  if (route.type === "crypto") {
+    const base = route.query.replace(/USDT$/, "");
+    return { name: `${base} / TetherUS`, exchange: "BINANCE", tag: "CRYPTO" };
+  }
+  if (symNameCache[route.query]) return symNameCache[route.query];
+  if (!state.apis.alpacaKey) return { name: route.query, exchange: "US", tag: "STOCK" };
+  try {
+    const headers = { "APCA-API-KEY-ID": state.apis.alpacaKey, "APCA-API-SECRET-KEY": state.apis.alpacaSecret };
+    const res = await alpacaFetch(`https://paper-api.alpaca.markets/v2/assets/${encodeURIComponent(route.query)}`, { headers }, 2);
+    if (res.ok) {
+      const a = await res.json();
+      const meta = { name: a.name || route.query, exchange: a.exchange || "US", tag: /ETF/i.test(a.name || "") ? "ETF" : "STOCK" };
+      symNameCache[route.query] = meta;
+      localStorage.setItem("tv_sym_names", JSON.stringify(symNameCache));
+      return meta;
+    }
+  } catch {}
+  return { name: route.query, exchange: "US", tag: "STOCK" };
+}
+
+async function fetchCryptoDetail(route) {
+  const [tRes, kRes] = await Promise.all([
+    fetch(`https://api.binance.com/api/v3/ticker/24hr?symbol=${route.query}`),
+    fetch(`https://api.binance.com/api/v3/klines?symbol=${route.query}&interval=1d&limit=31`)
+  ]);
+  if (!tRes.ok) throw new Error("ticker");
+  const t = await tRes.json();
+  const k = kRes.ok ? await kRes.json() : [];
+  const past = k.slice(0, -1).map(r => Number(r[5]));
+  return {
+    type: "crypto",
+    last: Number(t.lastPrice),
+    refClose: Number(t.lastPrice) - Number(t.priceChange), // precio de hace 24 h
+    dayHigh: Number(t.highPrice), dayLow: Number(t.lowPrice),
+    volume: Number(t.volume),
+    avgVol: past.length ? past.reduce((s, v) => s + v, 0) / past.length : null,
+    session: { key: "open", label: "Mercado abierto 24/7", ext: "" },
+    news: null
+  };
+}
+
+async function fetchStockDetail(route) {
+  if (!state.apis.alpacaKey) throw new Error("Faltan API Keys de Alpaca");
+  const headers = { "APCA-API-KEY-ID": state.apis.alpacaKey, "APCA-API-SECRET-KEY": state.apis.alpacaSecret };
+  const q = encodeURIComponent(route.query);
+  const snap = feed => alpacaFetch(`https://data.alpaca.markets/v2/stocks/${q}/snapshot?feed=${feed}`, { headers }, 1)
+    .then(r => (r.ok ? r.json() : null)).catch(() => null);
+  // Velas diarias SIP hasta hace 16 min (el plan gratis no permite SIP más reciente).
+  const end = new Date(Date.now() - 16 * 60000).toISOString();
+  const start = new Date(Date.now() - 60 * 86400000).toISOString();
+  const barsP = alpacaFetch(`https://data.alpaca.markets/v2/stocks/${q}/bars?timeframe=1Day&start=${start}&end=${end}&limit=60&feed=sip&adjustment=split`, { headers }, 2)
+    .then(r => (r.ok ? r.json() : null)).catch(() => null);
+  const newsP = alpacaFetch(`https://data.alpaca.markets/v1beta1/news?symbols=${q}&limit=1&sort=desc`, { headers }, 2)
+    .then(r => (r.ok ? r.json() : null)).catch(() => null);
+  const [si, ss, bars, news] = await Promise.all([snap("iex"), snap("delayed_sip"), barsP, newsP]);
+  const daily = (ss && ss.prevDailyBar && ss.dailyBar) ? ss : si;
+  if (!daily || !daily.prevDailyBar || !daily.dailyBar) throw new Error("Sin datos de Alpaca");
+
+  const session = getStockSessionInfo();
+  const trades = [si && si.latestTrade, ss && ss.latestTrade].filter(t => t && t.p && t.t);
+  trades.sort((a, b) => new Date(b.t) - new Date(a.t));
+  const latest = trades.length ? trades[0].p : daily.dailyBar.c;
+
+  // Fuera del horario regular el precio principal es el último cierre regular y aparte
+  // se muestra el pre/post-market. Durante la sesión, el último precio.
+  const regClose = daily.dailyBar.c;
+  const isRegular = session.key === "open";
+  const dayBars = (bars && bars.bars) || [];
+  // Volumen promedio: últimas 30 sesiones completas (sin la de hoy).
+  const todayKey = new Date().toISOString().slice(0, 10);
+  const done = dayBars.filter(b => b.t.slice(0, 10) !== todayKey).slice(-30);
+  const avgVol = done.length ? done.reduce((s, b) => s + b.v, 0) / done.length : null;
+  const n = news && news.news && news.news[0];
+
+  return {
+    type: "stock",
+    last: isRegular ? latest : regClose,
+    refClose: daily.prevDailyBar.c,
+    regClose,
+    extPrice: isRegular ? null : latest,
+    dayHigh: daily.dailyBar.h, dayLow: daily.dailyBar.l,
+    volume: (ss && ss.dailyBar && ss.dailyBar.v) || daily.dailyBar.v,
+    avgVol,
+    session,
+    news: n ? { headline: n.headline, url: n.url, source: n.source, at: n.created_at } : null
+  };
+}
+
+async function refreshSymbolDetail(force = false) {
+  const sym = state.symbol;
+  if (!force && symDetail.sym === sym && Date.now() - symDetail.at < SYM_DETAIL_REFRESH_MS) return;
+  const token = ++symDetail.token;
+  const route = resolveSymbolRouting(sym);
+  if (symDetail.sym !== sym) { symDetail.data = null; symDetail.error = ""; }
+  symDetail.sym = sym;
+  symDetail.at = Date.now();
+  symDetail.loading = true;
+  renderSymbolDetail();
+  try {
+    const [meta, data] = await Promise.all([
+      getSymbolMeta(sym, route),
+      route.type === "crypto" ? fetchCryptoDetail(route) : fetchStockDetail(route)
+    ]);
+    if (token !== symDetail.token) return;
+    symDetail.meta = meta;
+    symDetail.data = data;
+    symDetail.error = "";
+  } catch (err) {
+    if (token !== symDetail.token) return;
+    symDetail.meta = symDetail.meta || await getSymbolMeta(sym, route).catch(() => null);
+    symDetail.error = err && err.message ? err.message : "Sin datos";
+  }
+  symDetail.loading = false;
+  renderSymbolDetail();
+}
+
+// Precio en vivo: la última vela del gráfico (cripto y sesión regular) o el
+// pre/post-market (acciones fuera de horario).
+function liveDetailPrice(d) {
+  const c = state.candles && state.candles[state.candles.length - 1];
+  const live = c && symDetail.sym === state.symbol ? c.close : null;
+  if (!live) return { main: d.last, ext: d.extPrice };
+  if (d.type === "crypto" || d.session.key === "open") return { main: live, ext: null };
+  return { main: d.last, ext: live };
+}
+
+function renderSymbolDetail() {
+  const body = document.getElementById("symDetailBody");
+  if (!body) return;
+  const sym = symDetail.sym || state.symbol;
+  const route = resolveSymbolRouting(sym);
+  const meta = symDetail.meta || {};
+  const d = symDetail.data;
+  const initials = route.query.replace(/USDT$/, "").slice(0, 2);
+  const logoBg = meta.color || (route.type === "crypto" ? "#f0b90b" : "#2962ff");
+
+  const head = `
+    <div class="sd-head">
+      <span class="sd-logo" style="background:${logoBg}">${escapeHtmlText(initials)}</span>
+      <span class="sd-sym">${escapeHtmlText(sym)}</span>
+    </div>
+    <div class="sd-name">${escapeHtmlText(meta.name || route.query)} · ${escapeHtmlText(meta.exchange || (route.type === "crypto" ? "BINANCE" : "US"))}</div>
+    <div class="sd-type">${route.type === "crypto" ? "Spot · Cripto" : (meta.tag === "ETF" ? "Fondo · ETF" : "Acción")}${route.query !== sym ? ` · datos de ${escapeHtmlText(route.query)}` : ""}</div>`;
+
+  if (!d) {
+    body.innerHTML = head + `<div class="sd-msg">${symDetail.loading ? "Cargando…" : escapeHtmlText(symDetail.error || "Sin datos")}</div>`;
+    return;
+  }
+
+  const { main, ext } = liveDetailPrice(d);
+  const chg = main - d.refClose;
+  const pct = d.refClose ? (chg / d.refClose) * 100 : 0;
+  const cls = chg > 0 ? "pos" : chg < 0 ? "neg" : "flat";
+  const sign = chg > 0 ? "+" : "";
+  const quote = route.type === "crypto" ? "USDT" : "USD";
+
+  let extHtml = "";
+  if (d.type === "stock" && d.session.ext && ext && d.regClose) {
+    const eChg = ext - d.regClose;
+    const ePct = (eChg / d.regClose) * 100;
+    const eCls = eChg > 0 ? "pos" : eChg < 0 ? "neg" : "flat";
+    const eSign = eChg > 0 ? "+" : "";
+    extHtml = `
+      <div class="sd-ext">
+        <span class="sd-ext-tag ${d.session.ext === "PRE" ? "pre" : "post"}">${d.session.ext === "PRE" ? "☀ Pre-market" : "☾ After-hours"}</span>
+        <span class="sd-ext-price">${fmtPriceDetail(ext)}</span>
+        <span class="sd-chg ${eCls}">${eSign}${fmtPriceDetail(eChg)} ${eSign}${ePct.toFixed(2)}%</span>
+      </div>`;
+  }
+
+  const volRatio = d.avgVol ? Math.min(1, d.volume / (Math.max(d.volume, d.avgVol) || 1)) : 0;
+  const avgRatio = d.avgVol ? Math.min(1, d.avgVol / (Math.max(d.volume, d.avgVol) || 1)) : 0;
+  const statusCls = d.session.key === "open" ? "open" : d.session.key === "closed" ? "closed" : "ext";
+
+  const newsHtml = d.news ? `
+    <a class="sd-news" href="${escapeAttr(d.news.url)}" target="_blank" rel="noopener noreferrer">
+      <div class="sd-news-top"><b>Noticias</b> · ${fmtAgo(d.news.at)}${d.news.source ? ` · ${escapeHtmlText(d.news.source)}` : ""}</div>
+      <div class="sd-news-title">${escapeHtmlText(d.news.headline)}</div>
+    </a>` : "";
+
+  body.innerHTML = head + `
+    <div class="sd-price-row">
+      <span class="sd-price ${cls}">${fmtPriceDetail(main)}</span><span class="sd-quote">${quote}</span>
+    </div>
+    <div class="sd-chg ${cls}">${sign}${fmtPriceDetail(chg)} &nbsp;${sign}${pct.toFixed(2)}%${d.type === "stock" && d.session.key !== "open" ? ` <span class="sd-muted">al cierre</span>` : ""}</div>
+    <div class="sd-status ${statusCls}"><span class="sd-dot"></span>${d.session.label}</div>
+    ${extHtml}
+    <div class="sd-range">
+      <span>Mín. ${fmtPriceDetail(d.dayLow)}</span><span>Rango del día</span><span>Máx. ${fmtPriceDetail(d.dayHigh)}</span>
+    </div>
+    <div class="sd-vol">
+      <div class="sd-vol-labels">
+        <span>Volumen<br><b>${fmtVolDetail(d.volume)}</b></span>
+        <span style="text-align:right">Volumen medio (30 días)<br><b>${fmtVolDetail(d.avgVol)}</b></span>
+      </div>
+      <div class="sd-vol-bars">
+        <span class="sd-vol-bar today" style="width:${(volRatio * 100).toFixed(1)}%"></span>
+        <span class="sd-vol-bar avg" style="width:${(avgRatio * 100).toFixed(1)}%"></span>
+      </div>
+    </div>
+    ${newsHtml}`;
+}
+
+(function setupSymbolDetail() {
+  const section = document.getElementById("symDetail");
+  const btn = document.getElementById("btnToggleSymDetail");
+  const apply = collapsed => {
+    section.classList.toggle("collapsed", collapsed);
+    btn.textContent = collapsed ? "▴" : "▾";
+    btn.title = collapsed ? "Mostrar la ficha del símbolo" : "Ocultar la ficha del símbolo";
+  };
+  apply(localStorage.getItem("tv_sym_detail_collapsed") === "1");
+  btn.addEventListener("click", () => {
+    const c = !section.classList.contains("collapsed");
+    apply(c);
+    localStorage.setItem("tv_sym_detail_collapsed", c ? "1" : "0");
+  });
+  // Cambio de símbolo: al instante. Datos: cada 60 s. Precio en vivo: cada segundo.
+  let lastSym = null, lastClose = null;
+  setInterval(() => {
+    if (document.hidden) return;
+    if (state.symbol !== lastSym) {
+      lastSym = state.symbol;
+      refreshSymbolDetail(true);
+      return;
+    }
+    refreshSymbolDetail();
+    const c = state.candles && state.candles[state.candles.length - 1];
+    if (symDetail.data && c && c.close !== lastClose && !section.classList.contains("collapsed")) {
+      lastClose = c.close;
+      renderSymbolDetail();
+    }
+  }, 1000);
+})();
+
+// ============================================================================
 // 22. CONTROLES UI, TIPO DE GRÁFICO (VELAS/LÍNEA), TEMA Y MODALES
 // ============================================================================
 function setTool(tool) {

@@ -10,7 +10,7 @@
   <meta name="apple-mobile-web-app-title" content="Charting Pro" />
   <title>Terminal Charting — Pro</title>
   <!-- Al cambiar app.js o style.css, subir el número de versión (?v=) en estas dos líneas. -->
-  <link rel="stylesheet" href="style.css?v=2026-12-16h" />
+  <link rel="stylesheet" href="style.css?v=2026-12-16i" />
   <link rel="manifest" href="manifest.json" />
   <link rel="apple-touch-icon" href="icon-192.png" />
   <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
@@ -336,6 +336,12 @@
       </div>
 
       <div id="watchlistItems" class="wl-list"></div>
+
+      <!-- FICHA DEL SÍMBOLO EN PANTALLA (precio, variación, pre/post, volumen, noticia) -->
+      <section id="symDetail" class="sym-detail">
+        <button id="btnToggleSymDetail" class="sym-detail-toggle" title="Mostrar / ocultar la ficha del símbolo">▾</button>
+        <div id="symDetailBody" class="sym-detail-body"></div>
+      </section>
     </aside>
   </div>
 
@@ -505,7 +511,7 @@
   </div>
 
   <!-- Al cambiar app.js u orderflow.js, subir el ?v= de ambas líneas (mismo número). -->
-  <script src="app.js?v=2026-12-16k"></script>
-  <script src="orderflow.js?v=2026-12-16k"></script>
+  <script src="app.js?v=2026-12-16l"></script>
+  <script src="orderflow.js?v=2026-12-16l"></script>
 </body>
 </html>
