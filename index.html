@@ -10,7 +10,7 @@
   <meta name="apple-mobile-web-app-title" content="Charting Pro" />
   <title>Terminal Charting — Pro</title>
   <!-- Al cambiar app.js o style.css, subir el número de versión (?v=) en estas dos líneas. -->
-  <link rel="stylesheet" href="style.css?v=2026-12-16d" />
+  <link rel="stylesheet" href="style.css?v=2026-12-16e" />
   <link rel="manifest" href="manifest.json" />
   <link rel="apple-touch-icon" href="icon-192.png" />
   <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
@@ -118,6 +118,9 @@
 
       <button id="btnSyncNow" class="topbar-btn" title="Sincronizar con GitHub Gist">☁ Guardar</button>
       <button id="btnApiSettings" class="topbar-btn" title="Configurar APIs (Alpaca / GitHub)">🔑 APIs</button>
+      <button id="btnToggleWatchlist" class="topbar-btn wl-toggle-btn" title="Mostrar / ocultar la lista de símbolos" aria-label="Lista de símbolos">
+        <svg viewBox="0 0 24 24" width="16" height="16"><rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><line x1="15" y1="4" x2="15" y2="20" stroke="currentColor" stroke-width="1.8"/></svg>
+      </button>
     </div>
   </header>
 
@@ -215,6 +218,7 @@
             <span id="hudFeed" class="hud-feed">SIP + IEX (ETH)</span>
             <span class="hud-log-tag">LOG</span>
             <span id="hudOhlc" class="hud-ohlc"></span>
+            <button id="btnToggleHudInd" class="hud-toggle-btn" title="Mostrar / ocultar la lista de indicadores">▾ <span id="hudIndCount"></span></button>
           </div>
           <div id="activeIndicatorsHud" class="hud-indicators"></div>
         </div>
@@ -304,7 +308,8 @@
       </div>
     </main>
 
-    <!-- PANEL DERECHO: WATCHLISTS POR CATEGORÍA -->
+    <!-- PANEL DERECHO: WATCHLISTS POR CATEGORÍA (en celular se abre como panel deslizable) -->
+    <div id="wlBackdrop" class="wl-backdrop"></div>
     <aside class="watchlist-panel">
       <div class="wl-header">
         <div class="wl-title-row">
@@ -313,6 +318,7 @@
           <div class="wl-actions">
             <button id="btnAddSymbolWl" title="Agregar ticker a esta lista">+</button>
             <button id="btnRefreshWl" title="Actualizar variaciones">↻</button>
+            <button id="btnCloseWatchlist" title="Ocultar la lista (más espacio para el gráfico)">»</button>
           </div>
         </div>
 
@@ -502,7 +508,7 @@
   </div>
 
   <!-- Al cambiar app.js u orderflow.js, subir el ?v= de ambas líneas (mismo número). -->
-  <script src="app.js?v=2026-12-16g"></script>
-  <script src="orderflow.js?v=2026-12-16g"></script>
+  <script src="app.js?v=2026-12-16h"></script>
+  <script src="orderflow.js?v=2026-12-16h"></script>
 </body>
 </html>

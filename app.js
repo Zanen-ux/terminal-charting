@@ -6242,6 +6242,83 @@ document.getElementById("btnAddSymbolWl").addEventListener("click", () => {
 
 document.getElementById("btnRefreshWl").addEventListener("click", refreshWatchlistChanges);
 
+// ---------------------------------------------------------------------------
+// LISTA DE SÍMBOLOS PLEGABLE + LEYENDA DE INDICADORES PLEGABLE (+ modo celular)
+// En escritorio el panel se oculta/muestra y la preferencia queda guardada.
+// En celular es un panel deslizable que arranca cerrado y se cierra al elegir.
+// ---------------------------------------------------------------------------
+const mobileLayoutQuery = window.matchMedia("(max-width: 768px), (pointer: coarse) and (max-height: 500px)");
+const isMobileLayout = () => mobileLayoutQuery.matches;
+
+function setWatchlistVisible(show) {
+  if (isMobileLayout()) {
+    document.body.classList.toggle("wl-open", show);
+  } else {
+    document.body.classList.toggle("wl-hidden", !show);
+    localStorage.setItem("tv_wl_hidden", show ? "0" : "1");
+  }
+}
+function isWatchlistVisible() {
+  return isMobileLayout() ? document.body.classList.contains("wl-open") : !document.body.classList.contains("wl-hidden");
+}
+document.body.classList.toggle("wl-hidden", localStorage.getItem("tv_wl_hidden") === "1");
+document.getElementById("btnToggleWatchlist").addEventListener("click", () => setWatchlistVisible(!isWatchlistVisible()));
+document.getElementById("btnCloseWatchlist").addEventListener("click", () => setWatchlistVisible(false));
+document.getElementById("wlBackdrop").addEventListener("click", () => setWatchlistVisible(false));
+// En celular, al tocar un símbolo de la lista se cierra el panel para ver el gráfico.
+document.querySelector(".watchlist-panel").addEventListener("click", e => {
+  if (isMobileLayout() && e.target.closest(".wl-row") && !e.target.closest(".wl-del")) {
+    setTimeout(() => setWatchlistVisible(false), 120);
+  }
+});
+mobileLayoutQuery.addEventListener("change", () => document.body.classList.remove("wl-open"));
+
+(function setupHudIndicatorToggle() {
+  const hud = document.querySelector(".chart-hud");
+  const list = document.getElementById("activeIndicatorsHud");
+  const btn = document.getElementById("btnToggleHudInd");
+  const countEl = document.getElementById("hudIndCount");
+  const stored = localStorage.getItem("tv_hud_ind_collapsed");
+  // En celular arranca plegada para no tapar el gráfico (salvo que el usuario la haya abierto antes).
+  const collapsed = stored === null ? isMobileLayout() : stored === "1";
+  const apply = c => {
+    hud.classList.toggle("hud-ind-collapsed", c);
+    btn.firstChild.textContent = c ? "▸ " : "▾ ";
+    btn.title = c ? "Mostrar la lista de indicadores" : "Ocultar la lista de indicadores";
+  };
+  apply(collapsed);
+  btn.addEventListener("click", () => {
+    const c = !hud.classList.contains("hud-ind-collapsed");
+    apply(c);
+    localStorage.setItem("tv_hud_ind_collapsed", c ? "1" : "0");
+  });
+  const updateCount = () => {
+    const n = list.children.length;
+    countEl.textContent = n ? `${n} ind.` : "";
+    btn.style.display = n ? "" : "none";
+  };
+  new MutationObserver(updateCount).observe(list, { childList: true });
+  updateCount();
+})();
+
+// El gráfico se ajusta solo a cualquier cambio de espacio: panel lateral, rotación
+// del celular, barra del navegador que aparece/desaparece, sub-paneles.
+(function setupChartAutoResize() {
+  let raf = 0;
+  const fit = () => {
+    raf = 0;
+    const r = chartContainer.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) {
+      chart.resize(Math.floor(r.width), Math.floor(r.height));
+      resizeCanvas();
+    }
+  };
+  if (window.ResizeObserver) {
+    new ResizeObserver(() => { if (!raf) raf = requestAnimationFrame(fit); }).observe(chartContainer);
+  }
+  window.addEventListener("orientationchange", () => setTimeout(fit, 250));
+})();
+
 const profileSelect = document.getElementById("profileSelect");
 profileSelect.value = state.activeProfile;
 refreshProfileSelectNames();
