@@ -10,7 +10,7 @@
   <meta name="apple-mobile-web-app-title" content="Charting Pro" />
   <title>Terminal Charting — Pro</title>
   <!-- Al cambiar app.js o style.css, subir el número de versión (?v=) en estas dos líneas. -->
-  <link rel="stylesheet" href="style.css?v=2026-12-16g" />
+  <link rel="stylesheet" href="style.css?v=2026-12-16h" />
   <link rel="manifest" href="manifest.json" />
   <link rel="apple-touch-icon" href="icon-192.png" />
   <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
@@ -86,10 +86,6 @@
           <div class="menu-sep"></div>
           <div class="menu-title">Medias Móviles (Grupo Único)</div>
           <button id="btnOpenMaGroup" class="menu-action">⚙ Configurar / Agregar Medias Móviles</button>
-          <button class="menu-action" data-quick-ma="EMA" data-period="20" data-color="#ffffff">+ Añadir EMA 20 (Blanca)</button>
-          <button class="menu-action" data-quick-ma="SMA" data-period="30" data-color="#2962ff">+ Añadir SMA 30 (Azul)</button>
-          <button class="menu-action" data-quick-ma="EMA" data-period="150" data-color="#fdd835">+ Añadir EMA 150 (Amarilla)</button>
-          <button class="menu-action" data-quick-ma="EMA" data-period="200" data-color="#ff9800">+ Añadir EMA 200 (Naranja)</button>
         </div>
       </div>
 
@@ -252,6 +248,7 @@
           <span id="selectedObjTitle" class="obj-title">Objeto</span>
           <select id="selQuickPreset" class="quick-preset-select hidden" title="Aplicar configuración guardada (Preset)"></select>
           <button id="btnAlertSelectedObj" class="hidden" title="Crear alerta en este nivel">🔔 Alerta</button>
+          <button id="btnLockSelectedObj" class="lock-btn" title="Bloquear: no se puede mover, editar ni borrar">🔓</button>
           <button id="btnEditSelectedObj" title="Configurar / Presets">⚙ Configurar</button>
           <button id="btnDeleteSelectedObj" class="danger" title="Eliminar objeto (Supr)">🗑 Eliminar</button>
         </div>
@@ -508,7 +505,7 @@
   </div>
 
   <!-- Al cambiar app.js u orderflow.js, subir el ?v= de ambas líneas (mismo número). -->
-  <script src="app.js?v=2026-12-16j"></script>
-  <script src="orderflow.js?v=2026-12-16j"></script>
+  <script src="app.js?v=2026-12-16k"></script>
+  <script src="orderflow.js?v=2026-12-16k"></script>
 </body>
 </html>

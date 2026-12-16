@@ -1362,3 +1362,17 @@ body.wl-hidden .watchlist-panel { display: none; }
   .tool-sep { width: 22px !important; height: 1px !important; margin: 3px 0 !important; }
   .cvd-pane-wrapper { max-height: 26dvh !important; }
 }
+
+/* Candado de dibujos en la barra flotante */
+.floating-obj-bar .lock-btn { min-width: 32px; font-size: 13px; }
+.floating-obj-bar .lock-btn.active { background: rgba(236, 201, 75, 0.18); border-color: #ecc94b; }
+.floating-obj-bar button:disabled, .floating-obj-bar select:disabled { opacity: 0.4; cursor: not-allowed; pointer-events: none; }
+
+/* Fibonacci: color por nivel */
+.fib-grid .fib-level-row { display: flex; align-items: center; gap: 6px; }
+.fib-grid .fib-level-row input[type="color"] { width: 26px; height: 20px; padding: 0; border: 1px solid var(--border); border-radius: 3px; background: none; cursor: pointer; flex-shrink: 0; }
+.fib-grid .fib-level-row label { flex-direction: row; align-items: center; gap: 5px; }
+
+/* Selector de color dentro de filas de dos columnas (texto de líneas) */
+.fib-custom-row .color-dual-row input[type="color"] { width: 34px; flex: 0 0 34px; }
+

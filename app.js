@@ -4018,6 +4018,59 @@ function renderSessionIndicators(plotRightX, canvasHeight) {
   }
 }
 
+// Color de un nivel de Fibonacci: el elegido por el usuario, o el de siempre
+// (0.5 y 0.618 en naranja, el resto en el color base).
+function fibLevelColor(d, lvl) {
+  const custom = d.levelColors && d.levelColors[String(lvl)];
+  if (custom) return custom;
+  return (lvl === 0.5 || lvl === 0.618) ? "#f6ad55" : (d.color || "#63b3ed");
+}
+
+// Texto sobre una línea (horizontal, rayo o tendencia). d.textH: left | center | right;
+// d.textV: above | middle | below. En "middle" el texto corta la línea con un fondo.
+function drawLineText(d, xa, ya, xb, yb) {
+  const txt = (d.text || "").trim();
+  if (!txt) return;
+  const h = d.textH || "right";
+  const v = d.textV || "above";
+  const size = Math.max(9, Math.min(28, d.textSize || 12));
+  const col = d.textColor || d.color || "#d1d4dc";
+  const pad = 6;
+  const len = Math.hypot(xb - xa, yb - ya);
+  if (len < 4) return;
+  // Ángulo de la línea, siempre legible (nunca boca abajo).
+  let ang = Math.atan2(yb - ya, xb - xa);
+  let ax = xa, ay = ya, bx = xb, by = yb;
+  if (ang > Math.PI / 2 || ang < -Math.PI / 2) {
+    ang += Math.PI;
+    [ax, ay, bx, by] = [xb, yb, xa, ya];
+  }
+  const t = h === "left" ? 0 : h === "center" ? 0.5 : 1;
+  const px = ax + (bx - ax) * t;
+  const py = ay + (by - ay) * t;
+
+  ctx.save();
+  ctx.translate(px, py);
+  ctx.rotate(ang);
+  ctx.font = `600 ${size}px -apple-system, BlinkMacSystemFont, "Trebuchet MS", Roboto, sans-serif`;
+  ctx.textAlign = h === "left" ? "left" : h === "center" ? "center" : "right";
+  const offX = h === "left" ? pad : h === "right" ? -pad : 0;
+  if (v === "middle") {
+    const w = ctx.measureText(txt).width;
+    const boxX = h === "left" ? offX - 4 : h === "right" ? offX - w - 4 : -w / 2 - 4;
+    ctx.fillStyle = document.documentElement.style.getPropertyValue("--bg-main") || DEFAULT_THEME.bgMain;
+    ctx.fillRect(boxX, -size * 0.65, w + 8, size * 1.3);
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = col;
+    ctx.fillText(txt, offX, 0.5);
+  } else {
+    ctx.textBaseline = v === "above" ? "bottom" : "top";
+    ctx.fillStyle = col;
+    ctx.fillText(txt, offX, v === "above" ? -4 : 4);
+  }
+  ctx.restore();
+}
+
 function renderOverlay() {
   const rect = overlayCanvas.getBoundingClientRect();
   ctx.clearRect(0, 0, rect.width, rect.height);
@@ -4049,7 +4102,8 @@ function renderOverlay() {
   }
 
   listToDraw.forEach(d => {
-    const isSel = d.id === state.selectedDrawingId;
+    // Un dibujo bloqueado no muestra manijas (no se puede arrastrar).
+    const isSel = d.id === state.selectedDrawingId && !d.locked;
     const style = d.lineStyle || (d.dashed ? "dashed" : "solid");
 
     if (d.type === "hline") {
@@ -4060,6 +4114,7 @@ function renderOverlay() {
       ctx.setLineDash(getCanvasLineDash(style));
       ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(plotRightX, y); ctx.stroke();
       ctx.setLineDash([]);
+      drawLineText(d, 0, y, plotRightX, y);
       if (isSel) drawHandle(plotRightX * 0.5, y);
     }
 
@@ -4073,6 +4128,7 @@ function renderOverlay() {
       ctx.setLineDash(getCanvasLineDash(style));
       ctx.beginPath(); ctx.moveTo(xStart, y); ctx.lineTo(plotRightX, y); ctx.stroke();
       ctx.setLineDash([]);
+      drawLineText(d, xStart, y, plotRightX, y);
       if (isSel) {
         drawHandle(xStart, y, "#ffffff", rayCol);
         drawHandle((xStart + plotRightX) * 0.5, y);
@@ -4093,6 +4149,7 @@ function renderOverlay() {
       ctx.setLineDash(d.preview ? [4, 4] : getCanvasLineDash(style));
       ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
       ctx.setLineDash([]);
+      if (!d.preview) drawLineText(d, x1, y1, x2, y2);
       if (isSel) { drawHandle(x1, y1); drawHandle(x2, y2); }
     }
 
@@ -4105,11 +4162,14 @@ function renderOverlay() {
       const baseColor = d.color || "#2962ff";
       ctx.fillStyle = hexToRgba(baseColor, d.opacity ?? 0.16);
       ctx.fillRect(left, top, w, h);
-      ctx.strokeStyle = baseColor;
-      ctx.lineWidth = d.lineWidth || 1.2;
-      ctx.setLineDash(getCanvasLineDash(style));
-      ctx.strokeRect(left, top, w, h);
-      ctx.setLineDash([]);
+      if (!d.noBorder || isSel) {
+        // Sin borde: solo el área. Si está seleccionado se marca el contorno punteado para ubicarlo.
+        ctx.strokeStyle = d.noBorder ? hexToRgba(baseColor, 0.7) : baseColor;
+        ctx.lineWidth = d.noBorder ? 1 : (d.lineWidth || 1.2);
+        ctx.setLineDash(d.noBorder ? [3, 3] : getCanvasLineDash(style));
+        ctx.strokeRect(left, top, w, h);
+        ctx.setLineDash([]);
+      }
       if (isSel) {
         const midY = (y1 + y2) * 0.5;
         drawHandle(x1, y1);
@@ -4142,7 +4202,7 @@ function renderOverlay() {
           : (d.p2.price - diff * lvl);
         const yLvl = mainSeries.priceToCoordinate(priceAtLvl);
         if (yLvl === null) return;
-        const col = (lvl === 0.5 || lvl === 0.618) ? "#f6ad55" : (d.color || "#63b3ed");
+        const col = fibLevelColor(d, lvl);
         ctx.strokeStyle = col;
         ctx.lineWidth = d.lineWidth || 1.2;
         ctx.beginPath(); ctx.moveTo(left, yLvl); ctx.lineTo(right, yLvl); ctx.stroke();
@@ -4446,7 +4506,7 @@ function distSegment(px, py, x1, y1, x2, y2) {
 
 function findHandleAt(mx, my) {
   const d = getCurrentDrawings().find(item => item.id === state.selectedDrawingId && isVisibleInTimeframe(item));
-  if (!d) return null;
+  if (!d || d.locked) return null;
   const mainSeries = getActiveMainSeries();
 
   if (d.type === "hline") {
@@ -4630,9 +4690,34 @@ function selectDrawing(id) {
   document.getElementById("selectedObjTitle").textContent = names[d.type] || "Dibujo";
   alertBtn.classList.toggle("hidden", d.type !== "hline" && d.type !== "hray");
   populateQuickPresetDropdown(d);
+  updateLockUi(d);
   bar.classList.remove("hidden");
   requestRedraw();
 }
+
+// Candado: un dibujo bloqueado no se mueve, no se edita, no se borra (ni con Supr,
+// ni con "Borrar todos", ni con Deshacer) hasta desbloquearlo.
+function updateLockUi(d) {
+  const locked = Boolean(d && d.locked);
+  const lockBtn = document.getElementById("btnLockSelectedObj");
+  lockBtn.textContent = locked ? "🔒" : "🔓";
+  lockBtn.classList.toggle("active", locked);
+  lockBtn.title = locked ? "Desbloquear dibujo" : "Bloquear: no se puede mover, editar ni borrar";
+  ["btnEditSelectedObj", "btnDeleteSelectedObj"].forEach(id => {
+    document.getElementById(id).disabled = locked;
+  });
+  const presetSel = document.getElementById("selQuickPreset");
+  if (presetSel) presetSel.disabled = locked;
+}
+
+document.getElementById("btnLockSelectedObj").addEventListener("click", () => {
+  const d = getCurrentDrawings().find(item => item.id === state.selectedDrawingId);
+  if (!d) return;
+  d.locked = !d.locked;
+  updateLockUi(d);
+  scheduleCloudSave();
+  requestRedraw();
+});
 
 document.getElementById("btnAlertSelectedObj").addEventListener("click", () => {
   const d = getCurrentDrawings().find(item => item.id === state.selectedDrawingId);
@@ -5264,8 +5349,45 @@ function buildPresetSectionHtml(type) {
   `;
 }
 
+// Sección "Texto" del modal de líneas (horizontal, rayo y tendencia).
+function escapeAttr(s) {
+  return String(s ?? "").replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+function renderLineTextSectionHtml(d) {
+  const h = d.textH || "right", v = d.textV || "above";
+  const opt = (val, cur, label) => `<option value="${val}" ${val === cur ? "selected" : ""}>${label}</option>`;
+  return `
+    <hr />
+    <div class="menu-title">Texto</div>
+    <label>Texto a mostrar <input type="text" id="edText" maxlength="80" placeholder="Ej: Soporte semanal" value="${escapeAttr(d.text)}" /></label>
+    <div class="fib-custom-row">
+      <label style="flex:1">Posición horizontal
+        <select id="edTextH">${opt("left", h, "Izquierda")}${opt("center", h, "Centro")}${opt("right", h, "Derecha")}</select>
+      </label>
+      <label style="flex:1">Posición vertical
+        <select id="edTextV">${opt("above", v, "Arriba de la línea")}${opt("middle", v, "En el medio (sobre la línea)")}${opt("below", v, "Debajo de la línea")}</select>
+      </label>
+    </div>
+    <div class="fib-custom-row">
+      <label style="flex:1">Color del texto ${renderDualColorInput("edTextColor", d.textColor || d.color || "#d1d4dc")}</label>
+      <label style="width:90px">Tamaño <input type="number" id="edTextSize" min="9" max="28" step="1" value="${d.textSize || 12}" /></label>
+    </div>
+  `;
+}
+// Estilo del texto (va también en los presets); el texto en sí se lee aparte.
+function readLineTextStyle(fallbackColor) {
+  return {
+    textH: document.getElementById("edTextH").value,
+    textV: document.getElementById("edTextV").value,
+    textColor: readDualColorValue("edTextColor", fallbackColor),
+    textSize: Math.max(9, Math.min(28, parseInt(document.getElementById("edTextSize").value, 10) || 12))
+  };
+}
+
 function deleteSelectedDrawing() {
   if (!state.selectedDrawingId) return;
+  const sel = getCurrentDrawings().find(item => item.id === state.selectedDrawingId);
+  if (sel && sel.locked) { setStatus("Dibujo bloqueado: desbloquealo con el candado para borrarlo", "warn"); return; }
   const prof = getCurrentProfile();
   const key = getDrawingKey();
   prof.drawings[key] = getCurrentDrawings().filter(d => d.id !== state.selectedDrawingId);
@@ -5360,16 +5482,19 @@ document.getElementById("btnEditSelectedObj").addEventListener("click", () => {
       <label>Color ${renderDualColorInput("edColor", d.color || "#4299e1")}</label>
       <label>Formato de trazado ${renderLineStyleSelect("edLineStyle", d.lineStyle || (d.dashed ? "dashed" : "solid"))}</label>
       <label>Grosor <input type="number" step="0.5" min="1" max="5" id="edWidth" value="${d.lineWidth || 1.4}" /></label>
+      ${renderLineTextSectionHtml(d)}
       ${renderTimeframeVisibilityHtml(d.visibleTimeframes, "edTfVis")}
     `;
     const readStyle = () => ({
       color: readDualColorValue("edColor", "#4299e1"),
       lineStyle: document.getElementById("edLineStyle").value,
-      lineWidth: parseFloat(document.getElementById("edWidth").value) || 1.4
+      lineWidth: parseFloat(document.getElementById("edWidth").value) || 1.4,
+      ...readLineTextStyle(readDualColorValue("edColor", "#4299e1"))
     });
     wirePresets(readStyle, data => { Object.assign(d, data); closeObjModal(); });
     document.getElementById("btnSaveObjModal").onclick = () => {
       d.price = parseFloat(document.getElementById("edPrice").value);
+      d.text = document.getElementById("edText").value.trim();
       Object.assign(d, readStyle());
       d.visibleTimeframes = readTimeframeVisibility(body, "edTfVis");
       closeObjModal();
@@ -5382,16 +5507,19 @@ document.getElementById("btnEditSelectedObj").addEventListener("click", () => {
       <label>Color ${renderDualColorInput("edColor", d.color || "#4299e1")}</label>
       <label>Formato de trazado ${renderLineStyleSelect("edLineStyle", d.lineStyle || "solid")}</label>
       <label>Grosor <input type="number" step="0.5" min="1" max="5" id="edWidth" value="${d.lineWidth || 1.4}" /></label>
+      ${renderLineTextSectionHtml(d)}
       ${renderTimeframeVisibilityHtml(d.visibleTimeframes, "edTfVis")}
     `;
     const readStyle = () => ({
       color: readDualColorValue("edColor", "#4299e1"),
       lineStyle: document.getElementById("edLineStyle").value,
-      lineWidth: parseFloat(document.getElementById("edWidth").value) || 1.4
+      lineWidth: parseFloat(document.getElementById("edWidth").value) || 1.4,
+      ...readLineTextStyle(readDualColorValue("edColor", "#4299e1"))
     });
     wirePresets(readStyle, data => { Object.assign(d, data); closeObjModal(); });
     document.getElementById("btnSaveObjModal").onclick = () => {
       d.pt.price = parseFloat(document.getElementById("edPrice").value);
+      d.text = document.getElementById("edText").value.trim();
       Object.assign(d, readStyle());
       d.visibleTimeframes = readTimeframeVisibility(body, "edTfVis");
       closeObjModal();
@@ -5403,17 +5531,25 @@ document.getElementById("btnEditSelectedObj").addEventListener("click", () => {
       <label>Color ${renderDualColorInput("edColor", d.color || "#2962ff")}</label>
       <label>Formato de trazado ${renderLineStyleSelect("edLineStyle", d.lineStyle || "solid")}</label>
       <label>Grosor de borde/línea <input type="number" step="0.5" min="1" max="5" id="edWidth" value="${d.lineWidth || 1.4}" /></label>
-      ${d.type === "rect" ? `<label>Opacidad relleno (0.05 - 0.8) <input type="number" step="0.05" min="0.05" max="0.8" id="edOpacity" value="${d.opacity ?? 0.16}" /></label>` : ""}
+      ${d.type === "rect" ? `
+        <label class="checkbox-row"><input type="checkbox" id="edShowBorder" ${d.noBorder ? "" : "checked"} /> Mostrar borde (desmarcado: solo el área sombreada)</label>
+        <label>Opacidad relleno (0.05 - 1) <input type="number" step="0.05" min="0.05" max="1" id="edOpacity" value="${d.opacity ?? 0.16}" /></label>` : renderLineTextSectionHtml(d)}
       ${renderTimeframeVisibilityHtml(d.visibleTimeframes, "edTfVis")}
     `;
     const readForm = () => ({
       color: readDualColorValue("edColor", "#2962ff"),
       lineStyle: document.getElementById("edLineStyle").value,
       lineWidth: parseFloat(document.getElementById("edWidth").value) || 1.4,
-      ...(d.type === "rect" ? { opacity: parseFloat(document.getElementById("edOpacity").value) || 0.16 } : {})
+      ...(d.type === "rect"
+        ? {
+            opacity: Math.max(0.05, Math.min(1, parseFloat(document.getElementById("edOpacity").value) || 0.16)),
+            noBorder: !document.getElementById("edShowBorder").checked
+          }
+        : readLineTextStyle(readDualColorValue("edColor", "#63b3ed")))
     });
     wirePresets(readForm, data => { Object.assign(d, data); closeObjModal(); });
     document.getElementById("btnSaveObjModal").onclick = () => {
+      if (d.type === "trendline") d.text = document.getElementById("edText").value.trim();
       Object.assign(d, readForm());
       d.visibleTimeframes = readTimeframeVisibility(body, "edTfVis");
       closeObjModal();
@@ -5442,13 +5578,14 @@ document.getElementById("btnEditSelectedObj").addEventListener("click", () => {
     const customLevels = [...current].filter(x => !baseLevels.includes(x));
     const allDisplayed = [...new Set([...baseLevels, ...customLevels])].sort((a, b) => a - b);
 
-    const renderFibBoxes = (lvlList) => {
-      return lvlList.map(l => `
-        <label class="checkbox-row">
-          <input type="checkbox" class="fib-chk" value="${l}" ${current.has(l) ? "checked" : ""} /> ${l}
-        </label>
-      `).join("");
-    };
+    // Cada nivel tiene su color. Los que no se tocaron siguen el color base.
+    const levelColors = { ...(d.levelColors || {}) };
+    const fibRowHtml = (l, checked) => `
+      <div class="fib-level-row">
+        <input type="color" class="fib-col" data-lvl="${l}" value="${fibLevelColor({ ...d, levelColors }, l)}" title="Color del nivel ${l}" />
+        <label class="checkbox-row"><input type="checkbox" class="fib-chk" value="${l}" ${checked ? "checked" : ""} /> ${l}</label>
+      </div>`;
+    const renderFibBoxes = (lvlList) => lvlList.map(l => fibRowHtml(l, current.has(l))).join("");
 
     body.innerHTML += `
       <label>Color base ${renderDualColorInput("edColor", d.color || "#63b3ed")}</label>
@@ -5456,7 +5593,10 @@ document.getElementById("btnEditSelectedObj").addEventListener("click", () => {
       <label>Grosor de línea <input type="number" step="0.5" min="1" max="5" id="edWidth" value="${d.lineWidth || 1.2}" /></label>
       <label class="checkbox-row"><input type="checkbox" id="edLogScale" ${d.logScale !== false ? "checked" : ""} /> Calcular niveles en escala logarítmica</label>
       <label class="checkbox-row"><input type="checkbox" id="edExt" ${d.extendRight ? "checked" : ""} /> Extender líneas a la derecha</label>
-      <div class="menu-title">Niveles activos</div>
+      <div class="menu-title" style="display:flex;justify-content:space-between;align-items:center;">
+        <span>Niveles activos (tocá el cuadrito de color para cambiarlo)</span>
+        <button type="button" id="btnResetFibColors" class="btn-secondary" style="padding:2px 8px;font-size:11px;">Restablecer colores</button>
+      </div>
       <div class="fib-grid" id="fibGridContainer">${renderFibBoxes(allDisplayed)}</div>
       <div class="menu-title" style="margin-top:4px;">Añadir nivel personalizado (ej. 0.75 o -0.27)</div>
       <div class="fib-custom-row">
@@ -5473,17 +5613,27 @@ document.getElementById("btnEditSelectedObj").addEventListener("click", () => {
       if (existing) {
         existing.checked = true;
       } else {
-        const lbl = document.createElement("label");
-        lbl.className = "checkbox-row";
-        lbl.innerHTML = `<input type="checkbox" class="fib-chk" value="${val}" checked /> ${val}`;
-        body.querySelector("#fibGridContainer").appendChild(lbl);
+        body.querySelector("#fibGridContainer").insertAdjacentHTML("beforeend", fibRowHtml(val, true));
       }
       body.querySelector("#inpCustomFibLvl").value = "";
+    };
+
+    // Al cambiar un color se marca como personalizado; "Restablecer" vuelve todos al color base.
+    body.querySelector("#fibGridContainer").addEventListener("input", e => {
+      if (e.target.classList.contains("fib-col")) levelColors[e.target.dataset.lvl] = e.target.value;
+    });
+    body.querySelector("#btnResetFibColors").onclick = () => {
+      Object.keys(levelColors).forEach(k => delete levelColors[k]);
+      const base = readDualColorValue("edColor", "#63b3ed");
+      body.querySelectorAll(".fib-col").forEach(inp => {
+        inp.value = fibLevelColor({ color: base, levelColors: {} }, parseFloat(inp.dataset.lvl));
+      });
     };
 
     const readForm = () => {
       const chosen = [...body.querySelectorAll(".fib-chk:checked")].map(el => parseFloat(el.value));
       return {
+        levelColors: { ...levelColors },
         color: readDualColorValue("edColor", "#63b3ed"),
         lineStyle: document.getElementById("edLineStyle").value,
         lineWidth: parseFloat(document.getElementById("edWidth").value) || 1.2,
@@ -6145,17 +6295,25 @@ document.querySelectorAll(".tool-btn[data-tool]").forEach(btn => {
 
 document.getElementById("btnUndoDraw").addEventListener("click", () => {
   const arr = getCurrentDrawings();
-  if (arr.length) {
-    arr.pop();
+  // Deshace el último dibujo que no esté bloqueado.
+  for (let i = arr.length - 1; i >= 0; i--) {
+    if (arr[i].locked) continue;
+    arr.splice(i, 1);
     selectDrawing(null);
     scheduleCloudSave();
+    return;
   }
 });
 
 document.getElementById("btnClearDraws").addEventListener("click", () => {
-  if (!confirm(`¿Borrar todos los dibujos de ${state.symbol}?`)) return;
+  const arr = getCurrentDrawings();
+  const lockedCount = arr.filter(d => d.locked).length;
+  const msg = lockedCount
+    ? `¿Borrar los dibujos de ${state.symbol}? Se conservan ${lockedCount} bloqueado(s).`
+    : `¿Borrar todos los dibujos de ${state.symbol}?`;
+  if (!confirm(msg)) return;
   const prof = getCurrentProfile();
-  prof.drawings[getDrawingKey()] = [];
+  prof.drawings[getDrawingKey()] = arr.filter(d => d.locked);
   selectDrawing(null);
   scheduleCloudSave();
 });
