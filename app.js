@@ -1355,10 +1355,21 @@ async function waitForAlpacaSlot() {
 // La prioridad se evalúa al despachar: si cambias de símbolo, lo pendiente del
 // anterior pasa atrás de la fila.
 const ALPACA_MAX_CONCURRENT = 4;
-// 150 y no 200: deja margen si la misma clave está abierta en otra pestaña o dispositivo.
-const ALPACA_MAX_PER_MIN = 150;
+// 180 y no 200: deja margen si la misma clave está abierta en otra pestaña o dispositivo
+// (y si igual se pasa, el 429 se reintenta solo).
+const ALPACA_MAX_PER_MIN = 180;
 const ALPACA_MAX_RETRIES = 4;
 const ALPACA_BG_MAX_PER_MIN = 110;   // tope para prioridad 2 (precarga); el resto queda libre
+const ALPACA_STALE = "__alpaca_stale__";
+
+// Segundos hasta que se libere cupo (0 si hay cupo ahora). Para avisar en pantalla.
+function alpacaWaitSeconds() {
+  const now = Date.now();
+  if (alpacaRate.backoffUntil > now) return Math.ceil((alpacaRate.backoffUntil - now) / 1000);
+  const recent = alpacaQueue.stamps.filter(t => now - t < 60000);
+  if (recent.length < ALPACA_MAX_PER_MIN) return 0;
+  return Math.ceil((60000 - (now - recent[0])) / 1000);
+}
 const alpacaQueue = { items: [], active: 0, stamps: [], timer: null, seq: 0 };
 
 function alpacaPriorityFor(url) {
@@ -1366,6 +1377,12 @@ function alpacaPriorityFor(url) {
     const r = resolveSymbolRouting(state.symbol || "");
     const qs = r.type === "ratio" ? r.legs.map(l => l.query) : [r.query];
     if (qs.some(q => q && url.includes(`/stocks/${encodeURIComponent(q)}/`))) return 0;
+    // Opciones (GEX / Movimiento esperado) del ticker abierto: van primero, antes
+    // que el relleno de los perfiles; las de un ticker que ya se dejó, al fondo.
+    if (url.includes("/options/")) {
+      const mine = qs.some(q => q && (url.includes(`/options/snapshots/${encodeURIComponent(q)}?`) || url.includes(`underlying_symbols=${encodeURIComponent(q)}&`)));
+      return mine ? 0 : 2;
+    }
   } catch (_) {}
   if (url.includes("/options/") || url.includes("/v2/assets/")) return 1;
   return 2;
@@ -1406,9 +1423,15 @@ function pumpAlpacaQueue() {
       return scheduleAlpacaPump(60000 - (now - oldestBgWindow) + 50);
     }
     const it = alpacaQueue.items.splice(best, 1)[0];
+    // Pedido de un ticker que ya se dejó: se descarta sin gastar cupo.
+    if (it.opts && typeof it.opts.isStale === "function" && it.opts.isStale()) {
+      it.reject(new Error(ALPACA_STALE));
+      continue;
+    }
     alpacaQueue.stamps.push(now);
     alpacaQueue.active++;
-    fetch(it.url, it.opts)
+    const { isStale: _ignored, ...fetchOpts } = it.opts || {};
+    fetch(it.url, fetchOpts)
       .then(res => {
         // 429 (límite) o error 5xx: el pedido vuelve a la fila y se reintenta
         // después de la pausa, en vez de perder ese tramo de datos.
@@ -6465,14 +6488,16 @@ async function fetchStockDetail(route) {
   if (!state.apis.alpacaKey) throw new Error("Faltan API Keys de Alpaca");
   const headers = { "APCA-API-KEY-ID": state.apis.alpacaKey, "APCA-API-SECRET-KEY": state.apis.alpacaSecret };
   const q = encodeURIComponent(route.query);
-  const snap = feed => alpacaFetch(`https://data.alpaca.markets/v2/stocks/${q}/snapshot?feed=${feed}`, { headers }, 1)
+  // Si el usuario ya cambió de ticker, lo que siga en la fila se descarta.
+  const isStale = () => symDetail.sym !== state.symbol || resolveSymbolRouting(state.symbol || "").query !== route.query;
+  const snap = feed => alpacaFetch(`https://data.alpaca.markets/v2/stocks/${q}/snapshot?feed=${feed}`, { headers, isStale }, 1)
     .then(r => (r.ok ? r.json() : null)).catch(() => null);
   // Velas diarias SIP hasta hace 16 min (el plan gratis no permite SIP más reciente).
   const end = new Date(Date.now() - 16 * 60000).toISOString();
   const start = new Date(Date.now() - 60 * 86400000).toISOString();
-  const barsP = alpacaFetch(`https://data.alpaca.markets/v2/stocks/${q}/bars?timeframe=1Day&start=${start}&end=${end}&limit=60&feed=sip&adjustment=split`, { headers }, 2)
+  const barsP = alpacaFetch(`https://data.alpaca.markets/v2/stocks/${q}/bars?timeframe=1Day&start=${start}&end=${end}&limit=60&feed=sip&adjustment=split`, { headers, isStale }, 2)
     .then(r => (r.ok ? r.json() : null)).catch(() => null);
-  const newsP = alpacaFetch(`https://data.alpaca.markets/v1beta1/news?symbols=${q}&limit=1&sort=desc`, { headers }, 2)
+  const newsP = alpacaFetch(`https://data.alpaca.markets/v1beta1/news?symbols=${q}&limit=1&sort=desc`, { headers, isStale }, 2)
     .then(r => (r.ok ? r.json() : null)).catch(() => null);
   const [si, ss, bars, news] = await Promise.all([snap("iex"), snap("delayed_sip"), barsP, newsP]);
   const daily = (ss && ss.prevDailyBar && ss.dailyBar) ? ss : si;
@@ -7316,7 +7341,7 @@ document.addEventListener("visibilitychange", () => {
 // (y subir el ?v= de app.js en index.html para que los navegadores lo noten).
 // ============================================================================
 var LAZY_MODULES = {
-  gex:       { file: "gex.js",       global: "Gex",       version: "2026-12-16-gexfix", types: ["GEX", "EXPECTED_MOVE"] },
+  gex:       { file: "gex.js",       global: "Gex",       version: "2026-12-16-gexfix2", types: ["GEX", "EXPECTED_MOVE"] },
   crt:       { file: "crt.js",       global: "CrtModule", version: "2026-12-16",  types: ["CRT"] },
   keyLevels: { file: "keylevels.js", global: "KeyLevels", version: "2026-12-16",  types: ["KEY_LEVELS"] },
   derivs:    { file: "derivs.js",    global: "Derivs",    version: "2026-12-16c",  types: ["DERIVS"] },

@@ -147,8 +147,15 @@
     return { "APCA-API-KEY-ID": state.apis.alpacaKey, "APCA-API-SECRET-KEY": state.apis.alpacaSecret };
   }
 
-  async function alpacaGet(url, headers) {
-    const res = typeof alpacaFetch === "function" ? await alpacaFetch(url, { headers }, 1) : await fetch(url, { headers });
+  async function alpacaGet(url, headers, isStale) {
+    // Prioridad automática: 0 si es el ticker abierto, 2 si ya se dejó (app.js).
+    let res;
+    try {
+      res = typeof alpacaFetch === "function" ? await alpacaFetch(url, { headers, isStale }, null) : await fetch(url, { headers });
+    } catch (err) {
+      if (typeof ALPACA_STALE !== "undefined" && err.message === ALPACA_STALE) throw new Error(CANCELLED);
+      throw err;
+    }
     if (res.status === 429) { noteAlpacaRateLimit(res); throw new Error("Alpaca pidió una pausa (límite de pedidos); reintenta solo"); }
     return res;
   }
@@ -178,7 +185,7 @@
         });
         if (token) q.set("page_token", token);
         checkStale(isStale);
-        const res = await alpacaGet(`${base}/v2/options/contracts?${q}`, headers);
+        const res = await alpacaGet(`${base}/v2/options/contracts?${q}`, headers, isStale);
         if (res.status === 401 || res.status === 403) { ok = false; lastErr = new Error("Alpaca rechazó las claves para opciones"); break; }
         if (!res.ok) throw new Error(`Alpaca (contratos) respondió ${res.status}`);
         const json = await res.json();
@@ -193,6 +200,46 @@
       }
     }
     throw lastErr || new Error("No se pudieron leer los contratos de Alpaca");
+  }
+
+  // GEX y Movimiento esperado usan las mismas opciones: se descargan una sola vez,
+  // con el rango que cubre a los dos, y cada uno se queda con su parte.
+  const EM_FETCH_CFG = { expiries: "45", strikeRange: 4 };
+  const shared = new Map(); // subyacente → { at, spot, cfg, promise }
+
+  function cfgDays(cfg) { return cfg.expiries === "0" ? 60 : Math.max(1, Number(cfg.expiries) || 30); }
+  function unionCfg() {
+    const parts = [];
+    const g = getInd();
+    if (isActive(g)) parts.push(cfgOf(g));
+    const e = getEmInd();
+    if (e && e.visible !== false) parts.push(EM_FETCH_CFG);
+    if (!parts.length) parts.push(EM_FETCH_CFG);
+    return {
+      expiries: String(Math.max(...parts.map(cfgDays))),
+      strikeRange: Math.max(...parts.map(p => Number(p.strikeRange) || 0))
+    };
+  }
+  function covers(big, need) { return cfgDays(big) >= cfgDays(need) && Number(big.strikeRange) >= Number(need.strikeRange); }
+
+  async function fetchAlpacaFor(src, cfg, spot, isStale) {
+    const u = src.underlying;
+    let entry = shared.get(u);
+    const usable = entry && covers(entry.cfg, cfg) && Math.abs(spot / entry.spot - 1) < 0.02 && Date.now() - entry.at < 60000;
+    if (!usable) {
+      const big = unionCfg();
+      if (!covers(big, cfg)) { big.expiries = String(Math.max(cfgDays(big), cfgDays(cfg))); big.strikeRange = Math.max(big.strikeRange, cfg.strikeRange); }
+      entry = { at: Date.now(), spot, cfg: big, promise: null };
+      // Se cancela solo si se cambia de ticker (no si cambia la configuración de uno de los dos).
+      const symAt = String(state.symbol || "");
+      entry.promise = fetchAlpaca(src, big, spot, () => String(state.symbol || "") !== symAt).catch(err => { if (shared.get(u) === entry) shared.delete(u); throw err; });
+      shared.set(u, entry);
+    }
+    const got = await entry.promise;
+    const lim = expiryLimitMs(cfg);
+    const lo = entry.spot * (1 - cfg.strikeRange / 100), hi = entry.spot * (1 + cfg.strikeRange / 100);
+    const opts = got.options.filter(o => o.exp <= lim && o.k >= lo && o.k <= hi);
+    return { ...got, options: keepNearestExpiry(opts, cfg) };
   }
 
   async function fetchAlpaca(src, cfg, spot, isStale) {
@@ -219,7 +266,7 @@
       });
       if (token) q.set("page_token", token);
       checkStale(isStale);
-      const res = await alpacaGet(`https://data.alpaca.markets/v1beta1/options/snapshots/${encodeURIComponent(u)}?${q}`, headers);
+      const res = await alpacaGet(`https://data.alpaca.markets/v1beta1/options/snapshots/${encodeURIComponent(u)}?${q}`, headers, isStale);
       if (!res.ok) throw new Error(`Alpaca (opciones) respondió ${res.status}`);
       const json = await res.json();
       Object.assign(snaps, json.snapshots || {});
@@ -355,7 +402,7 @@
     syncAll();
     const isStale = () => run.key !== key;
     try {
-      const got = src.kind === "deribit" ? await fetchDeribit(src, cfg, spot) : await fetchAlpaca(src, cfg, spot, isStale);
+      const got = src.kind === "deribit" ? await fetchDeribit(src, cfg, spot) : await fetchAlpacaFor(src, cfg, spot, isStale);
       const data = { ...got, source: src.label, fetchedAt: Date.now(), spot0: spot, flip: null };
       data.flip = data.options.length ? findFlip(data.options, spot, data.r, cfg.strikeRange) : null;
       // Qué lado del flip tiene gamma positiva (normalmente arriba, pero se verifica).
@@ -507,7 +554,8 @@
       const exp = cfg.expiries === "0" ? "próx. venc." : `≤${cfg.expiries} d`;
       rows.push(`${d.source} · OI ${shortDate(d.oiDate)} · ${exp} · hace ${mins} min${d.delayed ? " · demora 15'" : ""}`);
     } else if (run.loading) {
-      head = "GEX · cargando opciones…";
+      const wait = typeof alpacaWaitSeconds === "function" && resolveSource().kind === "alpaca" ? alpacaWaitSeconds() : 0;
+      head = wait > 0 ? `GEX · esperando cupo de Alpaca (${wait} s)…` : "GEX · cargando opciones…";
     } else if (run.error) {
       head = "GEX no disponible";
       headColor = "#f23645";
@@ -669,6 +717,18 @@
   };
 
   setInterval(() => { if (getInd()) refresh(); }, 30000);
+  // Mientras carga, se redibuja cada segundo para que el aviso de espera avance.
+  setInterval(() => { if (run.loading && getInd()) requestRedraw(); }, 1000);
+
+  // Arranca apenas se muestran las velas del ticker nuevo (de la caché o recién
+  // descargadas), sin esperar a que termine toda la carga del gráfico.
+  const origApply = window.applyBarsToChart;
+  window.applyBarsToChart = function () {
+    const r = origApply.apply(this, arguments);
+    if (getInd()) setTimeout(() => refresh(), 0);
+    if (getEmInd()) setTimeout(() => refreshEm(), 0);
+    return r;
+  };
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible" && getInd()) refresh();
   });
@@ -761,7 +821,7 @@
     const isStale = () => em.key !== key;
     try {
       const cfg = { expiries: "45", strikeRange: 4 };
-      const got = src.kind === "deribit" ? await fetchDeribit(src, cfg, spot) : await fetchAlpaca(src, cfg, spot, isStale);
+      const got = src.kind === "deribit" ? await fetchDeribit(src, cfg, spot) : await fetchAlpacaFor(src, cfg, spot, isStale);
       const picks = pickExpiries(got.options);
       const byExp = {};
       Object.entries(picks).forEach(([name, exp]) => {
