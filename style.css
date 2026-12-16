@@ -839,6 +839,21 @@ body {
 
 /* MODALES */
 .hidden { display: none !important; }
+
+/* Aviso en el botón Research: falta el informe macro de la semana (el resto del
+   estilo de Research se carga con research.js al abrirlo). */
+#btnOpenResearch.research-pending { position: relative; }
+#btnOpenResearch.research-pending::after {
+  content: "";
+  position: absolute;
+  top: 4px;
+  right: 3px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #ffb74d;
+  box-shadow: 0 0 0 2px var(--bg-panel);
+}
 .modal {
   position: fixed;
   inset: 0;

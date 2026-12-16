@@ -460,39 +460,22 @@
     </div>
   </div>
 
-  <!-- MODAL MÓDULO DE RESEARCH FUNDAMENTAL, TÉCNICO Y MACRO -->
+  <!-- MODAL RESEARCH: M1 MACRO · M2 EQUITY & OPCIONES · M3 EJECUCIÓN (contenido en research.js) -->
   <div id="researchModal" class="modal hidden">
     <div class="modal-card research-modal-card">
       <div class="modal-header">
         <div class="res-header-left">
-          <h3 id="resModalTitle">📊 Research — MU</h3>
-          <span id="resAssetBadge" class="hud-feed">STOCK</span>
-          <span id="resScoreBadge" class="res-score-pill">Score: --/100</span>
+          <h3>📊 Research</h3>
+          <span id="resProfileBadge" class="res-pill"></span>
         </div>
-        <div class="res-header-actions">
-          <button type="button" id="btnAutoFetchResearch" class="btn-secondary" title="Consultar métricas fundamentales y contexto actual">
-            ↻ Actualizar Datos
-          </button>
-          <button class="close-modal" data-close="researchModal">✕</button>
-        </div>
+        <button class="close-modal" data-close="researchModal">✕</button>
       </div>
-
       <div class="res-tabs" id="resTabBar">
-        <button type="button" class="res-tab active" data-res-tab="scorecard">🎯 Scorecard & Tesis</button>
-        <button type="button" class="res-tab" data-res-tab="fundamental">📑 Fundamental & Valuación</button>
-        <button type="button" class="res-tab" data-res-tab="mtf">📐 Confluencia MTF & Order Flow</button>
-        <button type="button" class="res-tab" data-res-tab="macro">🌐 Contexto Macro & Catalizadores</button>
+        <button type="button" class="res-tab active" data-res-tab="m1"><b>M1</b> Macro &amp; Liquidez</button>
+        <button type="button" class="res-tab" data-res-tab="m2"><b>M2</b> Equity &amp; Opciones</button>
+        <button type="button" class="res-tab" data-res-tab="m3"><b>M3</b> Ejecución &amp; Riesgo</button>
       </div>
-
-      <div id="resModalBody" class="modal-body res-body"></div>
-
-      <div class="modal-footer" style="justify-content: space-between;">
-        <span id="resSyncStatus" class="modal-note">Sincronizado con perfil local + Gist</span>
-        <div style="display:flex; gap:8px;">
-          <button type="button" id="btnExportResearchMd" class="btn-secondary">📋 Copiar Ficha</button>
-          <button type="button" id="btnSaveResearch" class="btn-primary">💾 Guardar Ficha</button>
-        </div>
-      </div>
+      <div id="resModalBody" class="res-body"></div>
     </div>
   </div>
 

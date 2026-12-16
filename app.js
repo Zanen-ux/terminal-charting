@@ -473,6 +473,8 @@ function applyChartType(save = false) {
     btn.classList.toggle("active-opt", btn.dataset.chartType === cType);
   });
 
+  // Los niveles de Research van en la serie visible (velas o línea).
+  if (typeof syncResearchLevels === "function" && document.readyState !== "loading") syncResearchLevels();
   if (save) scheduleCloudSave();
   requestRedraw();
 }
@@ -703,6 +705,7 @@ function refreshActiveProfileUi() {
   }
   renderWatchlist();
   syncIndicatorSeries();
+  refreshResearchUi();
   requestRedraw();
 }
 
@@ -1648,6 +1651,7 @@ function applyBarsToChart(bars, { resetZoom = false, preserveView = false, fresh
   }
   if (!preserveView) selectDrawing(null);
   syncIndicatorSeries();
+  syncResearchLevels();
   requestRedraw();
 }
 
@@ -4713,6 +4717,10 @@ document.addEventListener("keydown", e => {
     e.preventDefault();
     openAlertsModal(state.mousePos ? state.mousePos.price : null);
   }
+  if (e.altKey && e.key.toLowerCase() === "r") {
+    e.preventDefault();
+    openResearchModal();
+  }
   if (e.key === "Escape") {
     hideContextMenu();
     document.querySelectorAll(".modal").forEach(m => m.classList.add("hidden"));
@@ -4720,7 +4728,8 @@ document.addEventListener("keydown", e => {
     selectDrawing(null);
     setTool("cursor");
   }
-  if ((e.key === "Delete" || e.key === "Backspace") && document.activeElement.tagName !== "INPUT") {
+  const typing = ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName) || document.activeElement.isContentEditable;
+  if ((e.key === "Delete" || e.key === "Backspace") && !typing) {
     if (state.selectedDrawingId) deleteSelectedDrawing();
   }
 }, { capture: true });
@@ -6096,6 +6105,128 @@ document.querySelectorAll("[data-close]").forEach(btn => {
 });
 
 // ============================================================================
+// 22b. RESEARCH (M1 Macro · M2 Equity & Opciones · M3 Ejecución)
+// ----------------------------------------------------------------------------
+// Todo el módulo vive en research.js y se descarga recién al abrirlo por primera
+// vez: no suma peso ni trabajo al arranque. Aquí solo quedan dos cosas baratas:
+// los niveles guardados dibujados como líneas de precio nativas del gráfico y el
+// aviso de "informe semanal pendiente" en el botón.
+// ============================================================================
+// Cambiar este valor cada vez que se modifique research.js: obliga al navegador a
+// descargar la versión nueva en lugar de usar la guardada.
+const RESEARCH_SCRIPT_VERSION = "2026-12-16c";
+let researchScriptPromise = null;
+
+function loadResearchModule() {
+  if (window.Research) return Promise.resolve(window.Research);
+  if (!researchScriptPromise) {
+    researchScriptPromise = new Promise((resolve, reject) => {
+      const s = document.createElement("script");
+      s.src = `research.js?v=${RESEARCH_SCRIPT_VERSION}`;
+      s.onload = () => window.Research ? resolve(window.Research) : reject(new Error("research.js no se inicializó"));
+      s.onerror = () => { researchScriptPromise = null; reject(new Error("No se pudo cargar research.js")); };
+      document.head.appendChild(s);
+    });
+  }
+  return researchScriptPromise;
+}
+
+async function openResearchModal() {
+  try {
+    const R = await loadResearchModule();
+    R.open();
+  } catch (err) {
+    console.error(err);
+    setStatus(err.message, "error");
+  }
+}
+
+document.getElementById("btnOpenResearch").addEventListener("click", openResearchModal);
+
+// Semana operativa: sábado y domingo ya cuentan como la semana que empieza el lunes.
+function getResearchWeekId(nowSec = Date.now() / 1000) {
+  const ny = getNyLocalParts(nowSec);
+  const d = new Date(Date.UTC(ny.year, ny.month - 1, ny.day));
+  const dow = d.getUTCDay();
+  const delta = dow === 6 ? 2 : dow === 0 ? 1 : 1 - dow;
+  d.setUTCDate(d.getUTCDate() + delta);
+  return d.toISOString().slice(0, 10);
+}
+
+function getProfileResearch(prof = getCurrentProfile()) {
+  if (!prof.research || typeof prof.research !== "object") prof.research = { m1: null, m2: {}, m3: {} };
+  if (!prof.research.m2) prof.research.m2 = {};
+  if (!prof.research.m3) prof.research.m3 = {};
+  return prof.research;
+}
+
+function updateResearchBadge() {
+  const btn = document.getElementById("btnOpenResearch");
+  if (!btn) return;
+  const m1 = getProfileResearch().m1;
+  const pending = !m1 || m1.week !== getResearchWeekId();
+  btn.classList.toggle("research-pending", pending);
+  btn.title = pending
+    ? "Research — falta el informe macro de esta semana (Alt+R)"
+    : "Research — M1 Macro · M2 Equity · M3 Ejecución (Alt+R)";
+}
+
+// Líneas de precio nativas (Lightweight Charts): no pasan por el canvas del
+// overlay, así que no suman costo al redibujado.
+var researchLines = { series: null, lines: [], sig: "" }; // var: puede usarse antes de esta línea
+
+function syncResearchLevels() {
+  const prof = getCurrentProfile();
+  const research = getProfileResearch(prof);
+  const series = getActiveMainSeries();
+  const sym = String(state.symbol || "").toUpperCase();
+  const show = prof.researchShowLevels !== false;
+  const m2 = show ? research.m2[sym] : null;
+  const m3 = show ? research.m3[sym] : null;
+  const levels = [];
+  const add = (price, title, color, style = 2) => {
+    const p = Number(price);
+    if (Number.isFinite(p) && p > 0) levels.push({ price: p, title, color, style });
+  };
+  if (m2 && m2.data) {
+    const d = m2.data;
+    if (d.zonaConfort) {
+      add(d.zonaConfort.desde, "Confort ↓", "#26a69a", 1);
+      add(d.zonaConfort.hasta, "Confort ↑", "#26a69a", 1);
+    }
+    add(d.putWall, "Put Wall", "#ef5350");
+    add(d.callWall, "Call Wall", "#42a5f5");
+    add(d.gammaFlip, d.gammaFlipInferido ? "Gamma Flip (inf.)" : "Gamma Flip", "#ffb74d");
+  }
+  if (m3 && m3.data) {
+    const d = m3.data;
+    if (d.entrada) {
+      add(d.entrada.desde, "Entrada ↓", "#b39ddb", 0);
+      add(d.entrada.hasta, "Entrada ↑", "#b39ddb", 0);
+    }
+    add(d.stop, "Stop", "#f44336", 0);
+    add(d.tp1, "TP1", "#66bb6a", 0);
+    add(d.tp2, "TP2", "#66bb6a", 0);
+    add(d.tp3, "TP3", "#66bb6a", 0);
+  }
+  const sig = `${sym}|${series === lineSeries ? "L" : "C"}|${JSON.stringify(levels)}`;
+  if (sig === researchLines.sig) return;
+  researchLines.sig = sig;
+  if (researchLines.series) researchLines.lines.forEach(l => { try { researchLines.series.removePriceLine(l); } catch (_) {} });
+  researchLines.lines = levels.map(l => series.createPriceLine({
+    price: l.price, color: l.color, lineWidth: 1, lineStyle: l.style,
+    axisLabelVisible: true, title: l.title
+  }));
+  researchLines.series = series;
+}
+
+function refreshResearchUi() {
+  updateResearchBadge();
+  syncResearchLevels();
+  if (window.Research && window.Research.isOpen()) window.Research.render();
+}
+
+// ============================================================================
 // 23. ARRANQUE DE LA TERMINAL
 // ============================================================================
 (async function init() {
@@ -6111,7 +6242,12 @@ document.querySelectorAll("[data-close]").forEach(btn => {
   // Velas y perfiles de la nube se piden a la vez: el gráfico no espera al Gist.
   refreshWatchlistChanges();
   await Promise.all([loadFromGist(), loadChartData(true)]);
+  refreshResearchUi();
   setInterval(refreshWatchlistChanges, 30000);
+  // El aviso del informe semanal se revisa al volver a la pestaña (cambio de semana).
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") updateResearchBadge();
+  });
 })();
 
 // ============================================================================
