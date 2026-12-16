@@ -362,7 +362,9 @@ const state = {
     alpacaKey: localStorage.getItem("tv_alpaca_key") || "",
     alpacaSecret: localStorage.getItem("tv_alpaca_secret") || "",
     gistId: localStorage.getItem("tv_gist_id") || "",
-    githubToken: localStorage.getItem("tv_github_token") || ""
+    githubToken: localStorage.getItem("tv_github_token") || "",
+    finnhubKey: localStorage.getItem("tv_finnhub_key") || "",
+    fmpKey: localStorage.getItem("tv_fmp_key") || ""
   },
   frvpDefault: {
     ...DEFAULT_FRVP_CONFIG,
@@ -6512,6 +6514,7 @@ function renderSymbolDetail() {
         <span class="sd-vol-bar avg" style="width:${(avgRatio * 100).toFixed(1)}%"></span>
       </div>
     </div>
+    ${route.type === "stock" && window.Earnings ? window.Earnings.detailHtml(route.query, main) : ""}
     ${newsHtml}`;
 }
 
@@ -6967,6 +6970,8 @@ document.getElementById("btnApiSettings").addEventListener("click", () => {
   document.getElementById("inpAlpacaSecret").value = state.apis.alpacaSecret;
   document.getElementById("inpGistId").value = state.apis.gistId;
   document.getElementById("inpGithubToken").value = state.apis.githubToken;
+  document.getElementById("inpFinnhubKey").value = state.apis.finnhubKey;
+  document.getElementById("inpFmpKey").value = state.apis.fmpKey;
   document.getElementById("apiModal").classList.remove("hidden");
 });
 
@@ -6980,6 +6985,14 @@ document.getElementById("btnSaveApis").addEventListener("click", async () => {
   localStorage.setItem("tv_alpaca_secret", state.apis.alpacaSecret);
   localStorage.setItem("tv_gist_id", state.apis.gistId);
   localStorage.setItem("tv_github_token", state.apis.githubToken);
+  const prevFinnhub = state.apis.finnhubKey, prevFmp = state.apis.fmpKey;
+  state.apis.finnhubKey = document.getElementById("inpFinnhubKey").value.trim();
+  state.apis.fmpKey = document.getElementById("inpFmpKey").value.trim();
+  localStorage.setItem("tv_finnhub_key", state.apis.finnhubKey);
+  localStorage.setItem("tv_fmp_key", state.apis.fmpKey);
+  if (state.apis.finnhubKey !== prevFinnhub || state.apis.fmpKey !== prevFmp) {
+    loadLazyModule("earnings").then(m => m && m.reset && m.reset()).catch(() => {});
+  }
 
   document.getElementById("apiModal").classList.add("hidden");
   await loadFromGist();
@@ -7159,8 +7172,21 @@ var LAZY_MODULES = {
   gex:       { file: "gex.js",       global: "Gex",       version: "2026-12-16c", types: ["GEX", "EXPECTED_MOVE"] },
   crt:       { file: "crt.js",       global: "CrtModule", version: "2026-12-16",  types: ["CRT"] },
   keyLevels: { file: "keylevels.js", global: "KeyLevels", version: "2026-12-16",  types: ["KEY_LEVELS"] },
-  derivs:    { file: "derivs.js",    global: "Derivs",    version: "2026-12-16c",  types: ["DERIVS"] }
+  derivs:    { file: "derivs.js",    global: "Derivs",    version: "2026-12-16c",  types: ["DERIVS"] },
+  // Earnings ("E" en el gráfico, analistas, calendario): se carga si hay clave de Finnhub o FMP.
+  earnings:  { file: "earnings.js",  global: "Earnings",  version: "2026-12-16",  types: [] }
 };
+setTimeout(() => {
+  if (state.apis.finnhubKey || state.apis.fmpKey) loadLazyModule("earnings").catch(err => console.warn(err));
+}, 1500);
+document.getElementById("btnOpenEarnings")?.addEventListener("click", async () => {
+  try {
+    const mod = await loadLazyModule("earnings");
+    mod.openCalendar();
+  } catch (err) {
+    setStatus(`Earnings: ${err.message}`, "warn");
+  }
+});
 var GEX_SCRIPT_VERSION = LAZY_MODULES.gex.version;   // compatibilidad con notas anteriores
 
 function loadLazyModule(name) {
