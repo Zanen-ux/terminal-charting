@@ -67,6 +67,10 @@
           <button id="btnAddFootprintInd" class="menu-action">+ Footprint (Bid × Ask + Imbalances)</button>
           <button id="btnAddBigTradesInd" class="menu-action">+ Big Trades (Burbujas Institucionales)</button>
           <button id="btnAddClusterStatInd" class="menu-action">+ Cluster Statistic (Tabla ATAS)</button>
+          <button id="btnAddDerivsInd" class="menu-action">+ Derivados Cripto (OI, Funding, Liquidaciones)</button>
+          <div class="menu-sep"></div>
+          <div class="menu-title">Niveles</div>
+          <button id="btnAddKeyLevelsInd" class="menu-action">+ Niveles clave (Día anterior, ON, IB, Semana, Mes)</button>
           <div class="menu-sep"></div>
           <div class="menu-title">Perfil de Volumen y Market Profile</div>
           <button id="btnAddSvpInd" class="menu-action">+ Perfil de Volumen de Sesión (SVP)</button>
@@ -75,6 +79,7 @@
           <div class="menu-sep"></div>
           <div class="menu-title">Opciones y Dealers</div>
           <button id="btnAddGexInd" class="menu-action">+ GEX (King, Call/Put Wall, Gamma Flip)</button>
+          <button id="btnAddExpectedMoveInd" class="menu-action">+ Movimiento esperado (volatilidad implícita)</button>
           <div class="menu-sep"></div>
           <div class="menu-title">Volumen</div>
           <button id="btnAddVolumeInd" class="menu-action">+ Volumen + Media Móvil</button>
@@ -270,6 +275,19 @@
           <button id="btnCloseCvdPane" class="cvd-mini-btn danger" title="Ocultar / Eliminar CVD">✕</button>
         </div>
         <canvas id="cvdCanvas"></canvas>
+      </div>
+
+      <!-- SUB-PANEL INFERIOR: DERIVADOS CRIPTO (OI, FUNDING, LIQUIDACIONES) · derivs.js -->
+      <div id="derivsPaneWrapper" class="cvd-pane-wrapper hidden" style="border-top: 1px solid #222938;">
+        <div id="derivsResizer" class="cvd-resizer" title="Arrastrar para redimensionar Derivados"></div>
+        <div class="cvd-hud">
+          <span class="cvd-dot" style="background:#f0b90b;"></span>
+          <span id="derivsHudTitle" class="cvd-title">Derivados</span>
+          <span id="derivsHudValues" class="cvd-values">Cargando…</span>
+          <button id="btnConfigDerivsPane" class="cvd-mini-btn" title="Configurar Derivados">⚙</button>
+          <button id="btnCloseDerivsPane" class="cvd-mini-btn danger" title="Eliminar Derivados">✕</button>
+        </div>
+        <canvas id="derivsCanvas" style="width:100%; height:100%; display:block;"></canvas>
       </div>
 
       <!-- SUB-PANEL INFERIOR: CLUSTER STATISTIC (ATAS) -->
@@ -484,7 +502,7 @@
   </div>
 
   <!-- Al cambiar app.js u orderflow.js, subir el ?v= de ambas líneas (mismo número). -->
-  <script src="app.js?v=2026-12-16f"></script>
-  <script src="orderflow.js?v=2026-12-16f"></script>
+  <script src="app.js?v=2026-12-16g"></script>
+  <script src="orderflow.js?v=2026-12-16g"></script>
 </body>
 </html>

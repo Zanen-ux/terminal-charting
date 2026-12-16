@@ -79,6 +79,8 @@ const DEFAULT_SVP_CONFIG = {
   pocLineStyle: "solid",
   pocLineWidth: 1.5,
   extendPoc: false,
+  showNakedPoc: false,          // POC vírgenes: POC de sesiones cerradas que el precio no volvió a tocar
+  nakedPocColor: "#f23645",
   showVah: true,
   vahColor: "#d1d4dc",
   vahLineStyle: "dotted",
@@ -107,6 +109,8 @@ const DEFAULT_TPO_CONFIG = {
   pocColor: "#ff9800",
   pocLineStyle: "solid",
   pocLineWidth: 1.6,
+  showNakedPoc: false,
+  nakedPocColor: "#ff9800",
   showVah: true,
   vahColor: "#d1d4dc",
   vahLineStyle: "dotted",
@@ -3738,6 +3742,74 @@ function drawHandle(x, y, fill = "#0b0e14", stroke = "#4299e1") {
   ctx.stroke();
 }
 
+function fmtLevelPrice(p) {
+  const a = Math.abs(p);
+  if (a >= 1) return p.toFixed(2);
+  if (a >= 0.01) return p.toFixed(4);
+  return a > 0 ? Number(p.toPrecision(4)).toString() : "0";
+}
+
+// POC vírgenes (naked POC): para cada sesión cerrada, busca si alguna vela posterior
+// tocó su POC. Devuelve un array paralelo a `profiles` con true si sigue virgen.
+// Memorizado por velas + POCs: solo se recalcula cuando cambia algo.
+const nakedPocMemo = new Map();
+function findNakedPocs(kind, profiles) {
+  const candles = state.candles;
+  const last = candles[candles.length - 1];
+  const sig = `${candles.length}|${last ? last.time + ":" + last.high + ":" + last.low : ""}|` +
+    profiles.map(p => `${p.lastCandleTime}:${p.pocPrice}`).join(",");
+  const memoKey = `${kind}|${state.symbol}|${state.timeframe}`;
+  const hit = nakedPocMemo.get(memoKey);
+  if (hit && hit.sig === sig) return hit.result;
+
+  const result = profiles.map((p, idx) => {
+    if (idx === profiles.length - 1) return false; // la sesión en curso todavía forma su POC
+    // Primera vela posterior a la sesión (búsqueda binaria).
+    let lo = 0, hi = candles.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (candles[mid].time <= p.lastCandleTime) lo = mid + 1; else hi = mid;
+    }
+    if (lo >= candles.length) return false;
+    for (let i = lo; i < candles.length; i++) {
+      if (candles[i].low <= p.pocPrice && candles[i].high >= p.pocPrice) return false;
+    }
+    return true;
+  });
+  nakedPocMemo.set(memoKey, { sig, result });
+  return result;
+}
+
+// Se dibujan aparte del perfil: un nPOC de una sesión que ya salió de la pantalla
+// por la izquierda igual se ve, desde el borde izquierdo.
+function drawNakedPocs(mainSeries, profiles, naked, plotRightX, color) {
+  profiles.forEach((p, idx) => {
+    if (!naked[idx]) return;
+    const next = profiles[idx + 1];
+    let xFrom = next ? chartPointToX({ time: next.firstCandleTime, futureBars: 0 }) : null;
+    if (xFrom === null || xFrom < 0) xFrom = 0;
+    drawNakedPocLine(mainSeries, p.pocPrice, xFrom, plotRightX, color);
+  });
+}
+
+function drawNakedPocLine(mainSeries, price, xFrom, plotRightX, color) {
+  const y = mainSeries.priceToCoordinate(price);
+  if (y === null || xFrom >= plotRightX) return;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1.2;
+  ctx.setLineDash([6, 4]);
+  ctx.beginPath(); ctx.moveTo(xFrom, y); ctx.lineTo(plotRightX, y); ctx.stroke();
+  ctx.setLineDash([]);
+  const txt = `nPOC ${fmtLevelPrice(price)}`;
+  ctx.font = "10px sans-serif";
+  const w = ctx.measureText(txt).width + 8;
+  const x = plotRightX - w - 4;
+  ctx.fillStyle = hexToRgba(color, 0.9);
+  ctx.fillRect(x, y - 8, w, 15);
+  ctx.fillStyle = "#ffffff";
+  ctx.fillText(txt, x + 4, y + 3);
+}
+
 function renderSessionIndicators(plotRightX, canvasHeight) {
   const prof = getCurrentProfile();
   const mainSeries = getActiveMainSeries();
@@ -3746,6 +3818,7 @@ function renderSessionIndicators(plotRightX, canvasHeight) {
   const svpInd = prof.indicators.find(i => i.type === "SVP" && i.visible !== false && isVisibleInTimeframe(i));
   if (svpInd) {
     const profiles = computeSessionVolumeProfiles(svpInd);
+    const svpNaked = svpInd.showNakedPoc ? findNakedPocs("svp", profiles) : null;
     profiles.forEach((vp, idx) => {
       const nextSess = profiles[idx + 1];
       const xStart = chartPointToX({ time: vp.firstCandleTime, futureBars: 0 });
@@ -3819,11 +3892,13 @@ function renderSessionIndicators(plotRightX, canvasHeight) {
       }
       ctx.setLineDash([]);
     });
+    if (svpNaked) drawNakedPocs(mainSeries, profiles, svpNaked, plotRightX, svpInd.nakedPocColor || DEFAULT_SVP_CONFIG.nakedPocColor);
   }
 
   const tpoInd = prof.indicators.find(i => i.type === "TPO" && i.visible !== false && isVisibleInTimeframe(i));
   if (tpoInd) {
     const profiles = computeTpoMarketProfiles(tpoInd);
+    const tpoNaked = tpoInd.showNakedPoc ? findNakedPocs("tpo", profiles) : null;
     profiles.forEach((tp, idx) => {
       const nextSess = profiles[idx + 1];
       const xStart = chartPointToX({ time: tp.firstCandleTime, futureBars: 0 });
@@ -3939,6 +4014,7 @@ function renderSessionIndicators(plotRightX, canvasHeight) {
       }
       ctx.setLineDash([]);
     });
+    if (tpoNaked) drawNakedPocs(mainSeries, profiles, tpoNaked, plotRightX, tpoInd.nakedPocColor || DEFAULT_TPO_CONFIG.nakedPocColor);
   }
 }
 
@@ -4991,6 +5067,8 @@ function openSvpModal(ind) {
     <label class="checkbox-row"><input type="checkbox" id="svpShowPoc" ${c.showPoc ? "checked" : ""} /> Mostrar línea POC</label>
     <label>Color POC ${renderDualColorInput("svpPocCol", c.pocColor)}</label>
     <label class="checkbox-row"><input type="checkbox" id="svpExtPoc" ${c.extendPoc ? "checked" : ""} /> Extender POC a la derecha</label>
+    <label class="checkbox-row"><input type="checkbox" id="svpNaked" ${c.showNakedPoc ? "checked" : ""} /> Marcar POC vírgenes (naked POC: el precio no volvió a tocarlos)</label>
+    <label>Color POC vírgenes ${renderDualColorInput("svpNakedCol", c.nakedPocColor)}</label>
     <label class="checkbox-row"><input type="checkbox" id="svpShowVah" ${c.showVah ? "checked" : ""} /> Mostrar VAH y VAL</label>
     ${renderTimeframeVisibilityHtml(c.visibleTimeframes, "svpTfVis")}
   `;
@@ -5010,6 +5088,8 @@ function openSvpModal(ind) {
     ind.showPoc = document.getElementById("svpShowPoc").checked;
     ind.pocColor = readDualColorValue("svpPocCol", "#f23645");
     ind.extendPoc = document.getElementById("svpExtPoc").checked;
+    ind.showNakedPoc = document.getElementById("svpNaked").checked;
+    ind.nakedPocColor = readDualColorValue("svpNakedCol", DEFAULT_SVP_CONFIG.nakedPocColor);
     const showVa = document.getElementById("svpShowVah").checked;
     ind.showVah = showVa;
     ind.showVal = showVa;
@@ -5044,6 +5124,8 @@ function openTpoModal(ind) {
     <label>Ancho perfil (% sesión) <input type="number" id="tpoWidth" min="15" max="95" value="${c.widthPercent}" /></label>
     <label>Color Área de Valor TPO ${renderDualColorInput("tpoVaCol", c.vaColor)}</label>
     <label>Color TPO POC ${renderDualColorInput("tpoPocCol", c.pocColor)}</label>
+    <label class="checkbox-row"><input type="checkbox" id="tpoNaked" ${c.showNakedPoc ? "checked" : ""} /> Marcar POC vírgenes (naked POC: el precio no volvió a tocarlos)</label>
+    <label>Color POC vírgenes ${renderDualColorInput("tpoNakedCol", c.nakedPocColor)}</label>
     <label class="checkbox-row"><input type="checkbox" id="tpoLetters" ${c.showLetters ? "checked" : ""} /> Mostrar letras TPO (A, B, C...) al hacer zoom</label>
     <label class="checkbox-row"><input type="checkbox" id="tpoIB" ${c.showIB ? "checked" : ""} /> Mostrar Initial Balance (IB High / Low)</label>
     <hr />
@@ -5066,6 +5148,8 @@ function openTpoModal(ind) {
     ind.widthPercent = parseInt(document.getElementById("tpoWidth").value, 10) || 52;
     ind.vaColor = readDualColorValue("tpoVaCol", "#26a69a");
     ind.pocColor = readDualColorValue("tpoPocCol", "#ff9800");
+    ind.showNakedPoc = document.getElementById("tpoNaked").checked;
+    ind.nakedPocColor = readDualColorValue("tpoNakedCol", DEFAULT_TPO_CONFIG.nakedPocColor);
     ind.showLetters = document.getElementById("tpoLetters").checked;
     ind.showIB = document.getElementById("tpoIB").checked;
     ind.showImbalances = document.getElementById("tpoImb").checked;
@@ -6467,77 +6551,200 @@ document.addEventListener("visibilitychange", () => {
 });
 
 // ============================================================================
-// 22c. GEX (Gamma Exposure) — el indicador vive en gex.js y solo se descarga si
-// el perfil activo lo tiene o al agregarlo desde el menú de indicadores.
-// Cambiar GEX_SCRIPT_VERSION cada vez que se modifique gex.js.
+// 22c. MÓDULOS BAJO DEMANDA — cada indicador pesado vive en su propio archivo y
+// solo se descarga si el perfil activo lo usa o al agregarlo desde el menú.
+// Al modificar uno de esos archivos, cambiar su `version` en esta tabla
+// (y subir el ?v= de app.js en index.html para que los navegadores lo noten).
 // ============================================================================
-var GEX_SCRIPT_VERSION = "2026-12-16";
-var gexScriptPromise = null;
+var LAZY_MODULES = {
+  gex:       { file: "gex.js",       global: "Gex",       version: "2026-12-16c", types: ["GEX", "EXPECTED_MOVE"] },
+  crt:       { file: "crt.js",       global: "CrtModule", version: "2026-12-16",  types: ["CRT"] },
+  keyLevels: { file: "keylevels.js", global: "KeyLevels", version: "2026-12-16",  types: ["KEY_LEVELS"] },
+  derivs:    { file: "derivs.js",    global: "Derivs",    version: "2026-12-16b",  types: ["DERIVS"] }
+};
+var GEX_SCRIPT_VERSION = LAZY_MODULES.gex.version;   // compatibilidad con notas anteriores
 
-function loadGexModule() {
-  if (window.Gex) return Promise.resolve(window.Gex);
-  if (!gexScriptPromise) {
-    gexScriptPromise = new Promise((resolve, reject) => {
+function loadLazyModule(name) {
+  const m = LAZY_MODULES[name];
+  if (window[m.global]) return Promise.resolve(window[m.global]);
+  if (!m.promise) {
+    m.promise = new Promise((resolve, reject) => {
       const s = document.createElement("script");
-      s.src = `gex.js?v=${GEX_SCRIPT_VERSION}`;
-      s.onload = () => window.Gex ? resolve(window.Gex) : reject(new Error("gex.js no se inicializó"));
-      s.onerror = () => { gexScriptPromise = null; reject(new Error("No se pudo cargar gex.js")); };
+      s.src = `${m.file}?v=${m.version}`;
+      s.onload = () => window[m.global] ? resolve(window[m.global]) : reject(new Error(`${m.file} no se inicializó`));
+      s.onerror = () => { m.promise = null; reject(new Error(`No se pudo cargar ${m.file}`)); };
       document.head.appendChild(s);
     });
   }
-  return gexScriptPromise;
+  return m.promise;
 }
 
-// Descarga los módulos bajo demanda (GEX, CRT) que use el perfil activo.
+function loadGexModule() { return loadLazyModule("gex"); }
+function loadCrtModule() { return loadLazyModule("crt"); }
+
+// Descarga los módulos bajo demanda que use el perfil activo (GEX, CRT, niveles...).
 function ensureGexModule() {
   const prof = getCurrentProfile();
   if (!prof || !Array.isArray(prof.indicators)) return;
-  if (!window.Gex && prof.indicators.some(i => i.type === "GEX")) loadGexModule().catch(err => console.warn(err));
-  if (!window.CrtModule && prof.indicators.some(i => i.type === "CRT")) loadCrtModule().catch(err => console.warn(err));
+  Object.keys(LAZY_MODULES).forEach(name => {
+    const m = LAZY_MODULES[name];
+    if (!window[m.global] && prof.indicators.some(i => m.types.includes(i.type))) {
+      loadLazyModule(name).catch(err => console.warn(err));
+    }
+  });
 }
 
-// ============================================================================
-// 22e. CRT (Candle Range Theory) — vive en crt.js y se descarga igual que GEX.
-// Cambiar CRT_SCRIPT_VERSION cada vez que se modifique crt.js.
-// ============================================================================
-var CRT_SCRIPT_VERSION = "2026-12-16";
-var crtScriptPromise = null;
+// Botones del menú de indicadores: [id del botón, módulo, función del módulo].
+[
+  ["btnAddGexInd", "gex", "add"],
+  ["btnAddExpectedMoveInd", "gex", "addExpectedMove"],
+  ["btnAddCrtInd", "crt", "add"],
+  ["btnAddKeyLevelsInd", "keyLevels", "add"],
+  ["btnAddDerivsInd", "derivs", "add"]
+].forEach(([btnId, name, fn]) => {
+  document.getElementById(btnId)?.addEventListener("click", async () => {
+    document.getElementById("indicatorsMenu")?.classList.add("hidden");
+    try {
+      const mod = await loadLazyModule(name);
+      mod[fn]();
+    } catch (err) {
+      console.error(err);
+      setStatus(err.message, "error");
+    }
+  });
+});
 
-function loadCrtModule() {
-  if (window.CrtModule) return Promise.resolve(window.CrtModule);
-  if (!crtScriptPromise) {
-    crtScriptPromise = new Promise((resolve, reject) => {
-      const s = document.createElement("script");
-      s.src = `crt.js?v=${CRT_SCRIPT_VERSION}`;
-      s.onload = () => window.CrtModule ? resolve(window.CrtModule) : reject(new Error("crt.js no se inicializó"));
-      s.onerror = () => { crtScriptPromise = null; reject(new Error("No se pudo cargar crt.js")); };
-      document.head.appendChild(s);
+// ============================================================================
+// 22f. ESTADÍSTICAS POR SESIÓN (para Niveles clave y Movimiento esperado)
+// Agrupa velas de 30 min en días, semanas y meses:
+//   · Acciones: día = sesión regular de Nueva York (09:30–16:00); overnight =
+//     post-market del día anterior + pre-market; IB = primera hora (09:30–10:30).
+//   · Cripto: día UTC (00:00); IB = primera hora UTC; sin overnight.
+// Se descarga con fetchFinalBars (caché IndexedDB + incremental) y se renueva cada 2 min.
+// ============================================================================
+var sessionStatsState = { key: "", at: 0, loading: null, stats: null };
+
+function getSessionStats() {
+  const route = resolveSymbolRouting(state.symbol || "");
+  const key = `${route.type}|${route.query}`;
+  if (sessionStatsState.key !== key) {
+    sessionStatsState.key = key;
+    sessionStatsState.stats = null;
+    sessionStatsState.at = 0;
+  }
+  const stale = Date.now() - sessionStatsState.at > 2 * 60 * 1000;
+  if (stale && !sessionStatsState.loading && !(route.type === "stock" && !state.apis.alpacaKey)) {
+    sessionStatsState.loading = fetchFinalBars(route, "30m")
+      .then(bars => {
+        if (sessionStatsState.key !== key) return;
+        sessionStatsState.stats = buildSessionStats(bars, route.type);
+        sessionStatsState.at = Date.now();
+        requestRedraw();
+        document.dispatchEvent(new CustomEvent("sessionstats"));
+      })
+      .catch(err => {
+        console.warn("Estadísticas de sesión:", err);
+        sessionStatsState.at = Date.now() - 90 * 1000; // reintenta en ~30 s
+      })
+      .finally(() => { sessionStatsState.loading = null; });
+  }
+  return sessionStatsState.stats;
+}
+
+function buildSessionStats(bars, type) {
+  const isStock = type === "stock";
+  const days = new Map();
+  const dayOf = key => {
+    let d = days.get(key);
+    if (!d) {
+      d = { key, open: null, high: -Infinity, low: Infinity, close: null, startSec: null,
+            ibH: -Infinity, ibL: Infinity, preH: -Infinity, preL: Infinity, postH: -Infinity, postL: Infinity, preStart: null };
+      days.set(key, d);
+    }
+    return d;
+  };
+
+  (bars || []).forEach(b => {
+    let key, mins;
+    if (isStock) {
+      const p = getNyLocalParts(b.time);
+      key = `${p.year}-${String(p.month).padStart(2, "0")}-${String(p.day).padStart(2, "0")}`;
+      mins = p.hour * 60 + p.minute;
+    } else {
+      const dt = new Date(b.time * 1000);
+      key = dt.toISOString().slice(0, 10);
+      mins = dt.getUTCHours() * 60 + dt.getUTCMinutes();
+    }
+    const d = dayOf(key);
+    const inMain = isStock ? (mins >= 570 && mins < 960) : true;
+    if (inMain) {
+      if (d.open === null) { d.open = b.open; d.startSec = b.time; }
+      if (b.high > d.high) d.high = b.high;
+      if (b.low < d.low) d.low = b.low;
+      d.close = b.close;
+      const ibEnd = isStock ? 630 : 60;
+      if (mins < ibEnd) {
+        if (b.high > d.ibH) d.ibH = b.high;
+        if (b.low < d.ibL) d.ibL = b.low;
+      }
+    } else if (mins < 570) {
+      if (d.preStart === null) d.preStart = b.time;
+      if (b.high > d.preH) d.preH = b.high;
+      if (b.low < d.preL) d.preL = b.low;
+    } else {
+      if (b.high > d.postH) d.postH = b.high;
+      if (b.low < d.postL) d.postL = b.low;
+    }
+  });
+
+  const list = [...days.values()].sort((a, b) => (a.key < b.key ? -1 : 1));
+  // Overnight de cada día = post-market del día anterior + pre-market propio.
+  for (let i = 0; i < list.length; i++) {
+    const d = list[i], prev = list[i - 1];
+    const h = Math.max(d.preH, prev ? prev.postH : -Infinity);
+    const l = Math.min(d.preL, prev ? prev.postL : Infinity);
+    d.onH = isFinite(h) ? h : null;
+    d.onL = isFinite(l) ? l : null;
+  }
+  const full = list.filter(d => d.open !== null);
+
+  // Semanas (lunes) y meses a partir de los días con sesión principal.
+  const group = keyFn => {
+    const m = new Map();
+    full.forEach(d => {
+      const k = keyFn(d.key);
+      let g = m.get(k);
+      if (!g) { g = { key: k, open: d.open, high: d.high, low: d.low, close: d.close, startSec: d.startSec, firstDay: d.key }; m.set(k, g); }
+      else {
+        if (d.high > g.high) g.high = d.high;
+        if (d.low < g.low) g.low = d.low;
+        g.close = d.close;
+      }
     });
-  }
-  return crtScriptPromise;
+    return [...m.values()];
+  };
+  const weekKey = k => {
+    const [y, mo, da] = k.split("-").map(Number);
+    const t = Date.UTC(y, mo - 1, da);
+    const dow = (new Date(t).getUTCDay() + 6) % 7; // lunes = 0
+    return new Date(t - dow * 86400000).toISOString().slice(0, 10);
+  };
+  const weeks = group(weekKey);
+  const months = group(k => k.slice(0, 7));
+
+  // Día en curso: el último con datos (en pre-market es "hoy" aunque no tenga sesión regular).
+  const current = list[list.length - 1] || null;
+  const prevFull = current && current.open !== null ? full[full.length - 2] : full[full.length - 1];
+  // La semana / el mes anterior solo valen si hay uno más viejo (si no, podría estar cortado).
+  return {
+    type, days: list, full, weeks, months, current,
+    prevDay: prevFull || null,
+    week: weeks[weeks.length - 1] || null,
+    prevWeek: weeks.length >= 3 ? weeks[weeks.length - 2] : null,
+    month: months[months.length - 1] || null,
+    prevMonth: months.length >= 3 ? months[months.length - 2] : null
+  };
 }
-
-document.getElementById("btnAddCrtInd")?.addEventListener("click", async () => {
-  document.getElementById("indicatorsMenu")?.classList.add("hidden");
-  try {
-    const C = await loadCrtModule();
-    C.add();
-  } catch (err) {
-    console.error(err);
-    setStatus(err.message, "error");
-  }
-});
-
-document.getElementById("btnAddGexInd").addEventListener("click", async () => {
-  document.getElementById("indicatorsMenu")?.classList.add("hidden");
-  try {
-    const G = await loadGexModule();
-    G.add();
-  } catch (err) {
-    console.error(err);
-    setStatus(err.message, "error");
-  }
-});
 
 // ============================================================================
 // 23. ARRANQUE DE LA TERMINAL

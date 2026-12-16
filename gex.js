@@ -659,7 +659,289 @@
     refresh(true);
   }
 
-  window.Gex = { add, refresh, _test: { gexAt, findFlip, computeLevels, bsGamma, solveIv, run, cache } };
+  // ===========================================================================
+  // MOVIMIENTO ESPERADO (indicador aparte, tipo "EXPECTED_MOVE")
+  // Rango de ±1 desviación (≈68 %) que el mercado de opciones descuenta hasta cada
+  // vencimiento: EM = precio de referencia × IV ATM × √T.
+  //   · Próximo vencimiento → desde el cierre del día anterior.
+  //   · ≈1 semana           → desde el cierre de la semana anterior.
+  //   · ≈1 mes              → desde el cierre del mes anterior.
+  // T se mide desde el inicio del período, así las bandas quedan fijas como niveles.
+  // ===========================================================================
+  const DEFAULT_EM_CFG = {
+    showNext: true,
+    showWeek: true,
+    showMonth: false,
+    show2Sigma: false,
+    fill: true,
+    colorNext: "#29b6f6",
+    colorWeek: "#e040fb",
+    colorMonth: "#00e676",
+    visibleTimeframes: [...ALL_TIMEFRAMES]
+  };
+  const EM_REFRESH_MIN = 15;
+  const emCache = new Map();
+  const em = { key: "", loading: false, error: "", data: null };
+
+  function getEmInd() {
+    const prof = getCurrentProfile();
+    return prof && Array.isArray(prof.indicators) ? prof.indicators.find(i => i.type === "EXPECTED_MOVE") : null;
+  }
+  function emCfgOf(ind) { return { ...DEFAULT_EM_CFG, ...(ind || {}) }; }
+
+  // IV ATM de un vencimiento: promedio de calls y puts de los 2 strikes más cercanos al precio.
+  function atmIv(opts, spot) {
+    const strikes = [...new Set(opts.map(o => o.k))].sort((a, b) => Math.abs(a - spot) - Math.abs(b - spot)).slice(0, 2);
+    const near = opts.filter(o => strikes.includes(o.k) && o.iv > 0);
+    if (!near.length) return null;
+    return near.reduce((s, o) => s + o.iv, 0) / near.length;
+  }
+
+  // Elige los vencimientos: el próximo, el más cercano al fin de esta semana (viernes)
+  // y el más cercano al fin de este mes, porque las bandas parten del inicio de la semana / mes.
+  function pickExpiries(opts) {
+    const now = Date.now();
+    const exps = [...new Set(opts.map(o => o.exp))].filter(e => e - now > 3 * 3600000).sort((a, b) => a - b);
+    if (!exps.length) return {};
+    const d = new Date(now);
+    const dow = d.getUTCDay();   // 0 = domingo; sábado y domingo apuntan al viernes siguiente
+    const weekTarget = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + ((5 - dow + 7) % 7), 20);
+    const monthEnd = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0, 20);
+    // Si el mes ya casi terminó (sin vencimientos antes del cierre), se usa el fin del mes siguiente.
+    const monthTarget = exps.some(e => e <= monthEnd + 3 * 86400000) ? monthEnd : Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 2, 0, 20);
+    const closest = target => exps.reduce((b, e) => (Math.abs(e - target) < Math.abs(b - target) ? e : b));
+    return { next: exps[0], week: closest(weekTarget), month: closest(monthTarget) };
+  }
+
+  async function refreshEm(force = false) {
+    const ind = getEmInd();
+    if (!ind || ind.visible === false || document.visibilityState === "hidden") return;
+    const spot = spotNow();
+    if (!(spot > 0)) return;
+    const key = String(state.symbol || "").toUpperCase();
+    const cached = emCache.get(key);
+    if (key !== em.key) {
+      em.key = key; em.error = ""; em.data = cached || null;
+      syncIndicatorSeries();
+    }
+    const fresh = cached && Date.now() - cached.fetchedAt < EM_REFRESH_MIN * 60000;
+    if ((fresh && !force) || em.loading) { requestRedraw(); return; }
+    const src = resolveSource();
+    if (src.kind === "none") { em.error = src.reason; em.data = null; syncIndicatorSeries(); return; }
+
+    em.loading = true;
+    syncIndicatorSeries();
+    try {
+      const cfg = { expiries: "45", strikeRange: 4 };
+      const got = src.kind === "deribit" ? await fetchDeribit(src, cfg, spot) : await fetchAlpaca(src, cfg, spot);
+      const picks = pickExpiries(got.options);
+      const byExp = {};
+      Object.entries(picks).forEach(([name, exp]) => {
+        if (!exp) return;
+        const iv = atmIv(got.options.filter(o => o.exp === exp), spot);
+        if (iv) byExp[name] = { exp, iv };
+      });
+      const data = { byExp, source: src.label, fetchedAt: Date.now(), delayed: got.delayed };
+      emCache.set(key, data);
+      if (em.key === key) {
+        em.data = data;
+        em.error = Object.keys(byExp).length ? "" : `Sin opciones cerca del precio para ${src.underlying}`;
+      }
+    } catch (err) {
+      console.warn("Movimiento esperado:", err);
+      if (em.key === key) em.error = err.message || String(err);
+    } finally {
+      em.loading = false;
+      syncIndicatorSeries();
+      requestRedraw();
+    }
+  }
+
+  // Bandas con su referencia (cierre del período anterior) y su inicio en el gráfico.
+  function emBands(cfg) {
+    if (!em.data) return [];
+    const st = typeof getSessionStats === "function" ? getSessionStats() : null;
+    const spot = spotNow();
+    const prevWeek = st && st.weeks.length >= 2 ? st.weeks[st.weeks.length - 2] : null;
+    const prevMonth = st && st.months.length >= 2 ? st.months[st.months.length - 2] : null;
+    const curStart = st && st.current ? (st.current.startSec || st.current.preStart) : null;
+    const defs = [
+      { name: "next", on: cfg.showNext, label: "EM próx.", color: cfg.colorNext,
+        ref: st && st.prevDay ? st.prevDay.close : spot, start: curStart },
+      { name: "week", on: cfg.showWeek, label: "EM sem.", color: cfg.colorWeek,
+        ref: prevWeek ? prevWeek.close : spot, start: st && st.week ? st.week.startSec : curStart },
+      { name: "month", on: cfg.showMonth, label: "EM mes", color: cfg.colorMonth,
+        ref: prevMonth ? prevMonth.close : spot, start: st && st.month ? st.month.startSec : curStart }
+    ];
+    const out = [];
+    defs.forEach(d => {
+      const e = em.data.byExp[d.name];
+      if (!d.on || !e || !(d.ref > 0)) return;
+      const fromMs = d.start ? d.start * 1000 : Date.now();
+      const T = Math.max((e.exp - fromMs) / 1000 / YEAR_SEC, 1 / 8760);
+      const move = d.ref * e.iv * Math.sqrt(T);
+      out.push({ ...d, exp: e.exp, iv: e.iv, move, pct: move / d.ref * 100 });
+    });
+    return out;
+  }
+
+  function renderEm(plotRightX, height) {
+    const ind = getEmInd();
+    if (!ind || ind.visible === false || !isVisibleInTimeframe(ind)) return;
+    const cfg = emCfgOf(ind);
+    const series = getActiveMainSeries();
+    const bands = emBands(cfg);
+    if (!bands.length) return;
+    ctx.save();
+    ctx.font = "10px sans-serif";
+    ctx.textBaseline = "middle";
+    bands.forEach(b => {
+      let x0 = b.start ? chartPointToX({ time: b.start, futureBars: 0 }) : 0;
+      if (x0 === null || x0 < 0) x0 = 0;
+      if (x0 >= plotRightX) return;
+      const sigmas = cfg.show2Sigma ? [1, 2] : [1];
+      const yUp1 = series.priceToCoordinate(b.ref + b.move);
+      const yDn1 = series.priceToCoordinate(b.ref - b.move);
+      if (cfg.fill && yUp1 !== null && yDn1 !== null) {
+        ctx.fillStyle = hexA(b.color, 0.05);
+        ctx.fillRect(x0, Math.min(yUp1, yDn1), plotRightX - x0, Math.abs(yDn1 - yUp1));
+      }
+      sigmas.forEach(s => {
+        [1, -1].forEach(dir => {
+          const price = b.ref + dir * b.move * s;
+          const y = series.priceToCoordinate(price);
+          if (y === null || y < -10 || y > height + 10) return;
+          ctx.strokeStyle = hexA(b.color, s === 1 ? 0.9 : 0.6);
+          ctx.lineWidth = s === 1 ? 1.4 : 1;
+          ctx.setLineDash(s === 1 ? [] : [5, 4]);
+          ctx.beginPath(); ctx.moveTo(x0, y); ctx.lineTo(plotRightX, y); ctx.stroke();
+          ctx.setLineDash([]);
+          const txt = `${b.label} ${dir > 0 ? "+" : "−"}${s}σ ${fPrice(price)} (${dir > 0 ? "+" : "−"}${fNum(b.pct * s, 1)}%)`;
+          const w = ctx.measureText(txt).width + 8;
+          ctx.fillStyle = "rgba(16,20,29,0.85)";
+          ctx.fillRect(x0 + 4, y - 7, w, 14);
+          ctx.fillStyle = b.color;
+          ctx.fillText(txt, x0 + 8, y + 0.5);
+        });
+      });
+    });
+    ctx.textBaseline = "alphabetic";
+    ctx.restore();
+  }
+
+  function emHudBadge(container, prof) {
+    const ind = prof.indicators.find(i => i.type === "EXPECTED_MOVE");
+    if (!ind) return;
+    const cfg = emCfgOf(ind);
+    const bands = emBands(cfg);
+    let info;
+    if (bands.length) info = bands.map(b => `${b.label.replace("EM ", "")} ±${fNum(b.pct, 1)}%`).join(" · ");
+    else if (em.loading) info = "cargando…";
+    else if (em.error) info = `<span style="color:#f23645">${em.error}</span>`;
+    else info = "—";
+    const badge = document.createElement("div");
+    badge.className = "ind-badge";
+    badge.innerHTML = `
+      <span class="ind-color-dot" style="background:${cfg.colorWeek}"></span>
+      <span style="opacity:${ind.visible === false ? 0.45 : 1}">Mov. esperado (${info})</span>
+      <button class="toggle-vis" title="Mostrar / Ocultar">${ind.visible === false ? "🚫" : "👁"}</button>
+      <button class="edit-ind" title="Configurar movimiento esperado">⚙</button>
+      <button class="del" title="Eliminar movimiento esperado">✕</button>
+    `;
+    badge.querySelector(".toggle-vis").onclick = () => {
+      ind.visible = ind.visible === false;
+      scheduleCloudSave();
+      syncIndicatorSeries();
+      refreshEm();
+    };
+    badge.querySelector(".edit-ind").onclick = () => openEmModal(ind);
+    badge.querySelector(".del").onclick = () => {
+      prof.indicators = prof.indicators.filter(i => i.id !== ind.id);
+      scheduleCloudSave();
+      syncIndicatorSeries();
+    };
+    container.appendChild(badge);
+  }
+
+  function openEmModal(ind) {
+    const cfg = emCfgOf(ind);
+    const body = document.getElementById("objModalBody");
+    const modal = document.getElementById("objSettingsModal");
+    document.getElementById("objModalTitle").textContent = "Configurar Movimiento esperado";
+    const chk = (id, key, text) => `<label class="checkbox-row"><input type="checkbox" id="${id}" ${cfg[key] ? "checked" : ""} /> ${text}</label>`;
+    body.innerHTML = `
+      <p class="modal-note">Rango que el mercado de opciones descuenta hasta cada vencimiento (±1σ ≈ 68 % de probabilidad): precio de referencia × volatilidad implícita ATM × √tiempo. Cada banda parte del cierre del período anterior y queda fija como nivel. Fuente: Deribit (cripto) o Alpaca (acciones, 15 min de demora). Se actualiza cada ${EM_REFRESH_MIN} min.</p>
+      ${chk("emNext", "showNext", "Próximo vencimiento (desde el cierre de ayer)")}
+      ${chk("emWeek", "showWeek", "Vencimiento ≈1 semana (desde el cierre de la semana anterior)")}
+      ${chk("emMonth", "showMonth", "Vencimiento ≈1 mes (desde el cierre del mes anterior)")}
+      <hr />
+      ${chk("em2s", "show2Sigma", "Mostrar también ±2σ (≈95 %)")}
+      ${chk("emFill", "fill", "Sombrear el rango ±1σ")}
+      <label>Color próximo vencimiento ${renderDualColorInput("emColNext", cfg.colorNext)}</label>
+      <label>Color semanal ${renderDualColorInput("emColWeek", cfg.colorWeek)}</label>
+      <label>Color mensual ${renderDualColorInput("emColMonth", cfg.colorMonth)}</label>
+      ${renderTimeframeVisibilityHtml(cfg.visibleTimeframes, "emTfVis")}
+    `;
+    wireDualColorInputs(body);
+    wireTimeframeVisibilityControls(body, "emTfVis");
+    modal.classList.remove("hidden");
+    document.getElementById("btnSaveObjModal").onclick = () => {
+      const val = id => document.getElementById(id).checked;
+      ind.showNext = val("emNext");
+      ind.showWeek = val("emWeek");
+      ind.showMonth = val("emMonth");
+      ind.show2Sigma = val("em2s");
+      ind.fill = val("emFill");
+      ind.colorNext = readDualColorValue("emColNext", DEFAULT_EM_CFG.colorNext);
+      ind.colorWeek = readDualColorValue("emColWeek", DEFAULT_EM_CFG.colorWeek);
+      ind.colorMonth = readDualColorValue("emColMonth", DEFAULT_EM_CFG.colorMonth);
+      ind.visibleTimeframes = readTimeframeVisibility(body, "emTfVis");
+      modal.classList.add("hidden");
+      scheduleCloudSave();
+      syncIndicatorSeries();
+    };
+  }
+
+  const origSyncEm = window.syncIndicatorSeries;
+  window.syncIndicatorSeries = function () {
+    origSyncEm.apply(this, arguments);
+    const container = document.getElementById("activeIndicatorsHud");
+    const prof = getCurrentProfile();
+    if (container && prof && Array.isArray(prof.indicators)) emHudBadge(container, prof);
+  };
+
+  const origRenderEm = window.renderOverlay;
+  window.renderOverlay = function () {
+    origRenderEm.apply(this, arguments);
+    if (!getEmInd()) return;
+    const rect = overlayCanvas.getBoundingClientRect();
+    const plotRightX = typeof chart.paneSize === "function" ? chart.paneSize().width : rect.width - 62;
+    try { renderEm(plotRightX, rect.height); } catch (err) { console.warn("Movimiento esperado:", err); }
+  };
+
+  const origLoadEm = window.loadChartData;
+  window.loadChartData = async function () {
+    const r = await origLoadEm.apply(this, arguments);
+    if (getEmInd()) refreshEm();
+    return r;
+  };
+  setInterval(() => { if (getEmInd()) refreshEm(); }, 60000);
+  document.addEventListener("sessionstats", () => { if (getEmInd()) syncIndicatorSeries(); });
+
+  function addExpectedMove() {
+    const prof = getCurrentProfile();
+    let ind = prof.indicators.find(i => i.type === "EXPECTED_MOVE");
+    if (!ind) {
+      ind = { id: "ind_expected_move", type: "EXPECTED_MOVE", visible: true, ...JSON.parse(JSON.stringify(DEFAULT_EM_CFG)) };
+      prof.indicators.push(ind);
+    } else ind.visible = true;
+    scheduleCloudSave();
+    syncIndicatorSeries();
+    refreshEm(true);
+  }
+
+  window.Gex = { add, addExpectedMove, refresh, refreshEm, _test: { gexAt, findFlip, computeLevels, bsGamma, solveIv, run, cache, em, emBands, atmIv, pickExpiries } };
   syncAll();
   refresh();
+  refreshEm();
 })();
