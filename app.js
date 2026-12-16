@@ -387,7 +387,14 @@ const state = {
   lastSymbolPrice: {},
   ws: null,
   sipRefreshTimer: null,
-  saveTimer: null
+  saveTimer: null,
+  dirtyProfiles: new Set(JSON.parse(localStorage.getItem("tv_dirty_profiles") || "[]")),
+  lastCloudPull: 0,
+  cloudPullInFlight: false,
+  saveInFlight: false,
+  saveQueued: false,
+  loadSeq: 0,
+  activeLoads: 0
 };
 
 // ============================================================================
@@ -572,74 +579,239 @@ function migrateLegacyIndicators(prof) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// SINCRONIZACIÓN POR PERFIL
+// Cada perfil vive en su propio archivo del Gist (terminal_perfil_1.json /
+// terminal_perfil_2.json). Un dispositivo solo sube los perfiles que modificó,
+// así un perfil nunca puede pisar los datos del otro. Cada perfil lleva la
+// marca _updatedAt (ms) para quedarse siempre con la versión más reciente.
+// El archivo antiguo terminal_data.json se lee solo para migrar y no se borra.
+// ---------------------------------------------------------------------------
+const PROFILE_IDS = ["perfil_1", "perfil_2"];
+const LEGACY_GIST_FILE = "terminal_data.json";
+const CLOUD_PULL_MIN_INTERVAL_MS = 15000;
+
+function profileGistFile(pid) {
+  return `terminal_${pid}.json`;
+}
+
+function getProfileStamp(p) {
+  return (p && Number(p._updatedAt)) || 0;
+}
+
+function hasCloudCredentials() {
+  return Boolean(state.apis.gistId && state.apis.githubToken);
+}
+
+function gistHeaders(extra = {}) {
+  return {
+    Authorization: `Bearer ${state.apis.githubToken}`,
+    Accept: "application/vnd.github+json",
+    ...extra
+  };
+}
+
+function persistLocalCloudCache() {
+  localStorage.setItem("tv_cloud_cache", JSON.stringify(state.cloudData));
+  localStorage.setItem("tv_dirty_profiles", JSON.stringify([...state.dirtyProfiles]));
+}
+
+async function readGistFileText(file) {
+  if (!file) return null;
+  // La API corta el contenido de archivos grandes (>1 MB): se lee el raw completo.
+  if (file.truncated && file.raw_url) {
+    const raw = await fetch(file.raw_url, { cache: "no-store" });
+    return raw.ok ? raw.text() : null;
+  }
+  return file.content || null;
+}
+
+async function fetchRemoteProfiles() {
+  const res = await fetch(`https://api.github.com/gists/${state.apis.gistId}`, {
+    headers: gistHeaders(),
+    cache: "no-store"
+  });
+  if (!res.ok) throw new Error(`Error leyendo Gist (${res.status})`);
+  const data = await res.json();
+  const files = data.files || {};
+  const remote = {};
+  const missingFiles = [];
+
+  let legacy = null;
+  for (const pid of PROFILE_IDS) {
+    const txt = await readGistFileText(files[profileGistFile(pid)]);
+    if (txt) {
+      try { remote[pid] = JSON.parse(txt); continue; } catch { /* archivo dañado: se trata como ausente */ }
+    }
+    missingFiles.push(pid);
+    if (legacy === null) {
+      const legacyTxt = await readGistFileText(files[LEGACY_GIST_FILE]);
+      try { legacy = legacyTxt ? JSON.parse(legacyTxt) : {}; } catch { legacy = {}; }
+    }
+    if (legacy[pid]) remote[pid] = legacy[pid];
+  }
+  return { remote, missingFiles };
+}
+
+// Devuelve la lista de perfiles cuyo contenido local cambió por datos remotos.
+function mergeRemoteProfiles(remote) {
+  const changed = [];
+  PROFILE_IDS.forEach(pid => {
+    const r = remote[pid];
+    const l = state.cloudData[pid];
+    if (!r) {
+      if (l) state.dirtyProfiles.add(pid); // existe aquí pero no en la nube: hay que subirlo
+      return;
+    }
+    const localWins = l && state.dirtyProfiles.has(pid) && getProfileStamp(l) >= getProfileStamp(r);
+    if (localWins) return;
+    if (!l || JSON.stringify(l) !== JSON.stringify(r)) {
+      state.cloudData[pid] = r;
+      changed.push(pid);
+    }
+    state.dirtyProfiles.delete(pid);
+  });
+  return changed;
+}
+
+function refreshProfileSelectNames() {
+  const sel = document.getElementById("profileSelect");
+  if (!sel) return;
+  Array.from(sel.options).forEach(opt => {
+    const p = state.cloudData[opt.value];
+    if (p && p.name) opt.textContent = p.name;
+  });
+}
+
+function applyProfileFrvpDefault() {
+  const prof = getCurrentProfile();
+  if (!prof.frvpDefault) {
+    const legacyCfg = JSON.parse(localStorage.getItem("tv_frvp_cfg") || "null");
+    if (legacyCfg) prof.frvpDefault = legacyCfg;
+  }
+  state.frvpDefault = { ...DEFAULT_FRVP_CONFIG, ...(prof.frvpDefault || {}) };
+}
+
+// Repinta todo lo que depende del perfil activo (sin recargar las velas).
+function refreshActiveProfileUi() {
+  applyProfileFrvpDefault();
+  applyProfileTheme();
+  updateAlertsBadge();
+  refreshProfileSelectNames();
+  if (state.selectedDrawingId && !getCurrentDrawings().some(d => d.id === state.selectedDrawingId)) {
+    selectDrawing(null);
+  }
+  renderWatchlist();
+  syncIndicatorSeries();
+  requestRedraw();
+}
+
+async function pullProfilesFromCloud({ force = false } = {}) {
+  if (!hasCloudCredentials() || state.cloudPullInFlight) return false;
+  if (!force && Date.now() - state.lastCloudPull < CLOUD_PULL_MIN_INTERVAL_MS) return false;
+  // No interrumpir al usuario mientras dibuja o arrastra un objeto.
+  if (state.draggingState || state.pendingPoint) return false;
+
+  state.cloudPullInFlight = true;
+  try {
+    const { remote, missingFiles } = await fetchRemoteProfiles();
+    state.lastCloudPull = Date.now();
+    const changed = mergeRemoteProfiles(remote);
+    // Migración: perfiles que aún no tienen su propio archivo en el Gist.
+    missingFiles.forEach(pid => { if (state.cloudData[pid]) state.dirtyProfiles.add(pid); });
+    persistLocalCloudCache();
+    if (changed.includes(state.activeProfile)) refreshActiveProfileUi();
+    else refreshProfileSelectNames();
+    if (state.dirtyProfiles.size) {
+      clearTimeout(state.saveTimer);
+      state.saveTimer = setTimeout(saveToGist, 1500);
+    }
+    return true;
+  } finally {
+    state.cloudPullInFlight = false;
+  }
+}
+
 async function loadFromGist() {
-  const { gistId, githubToken } = state.apis;
-  if (!gistId || !githubToken) {
+  if (!hasCloudCredentials()) {
     setStatus("Modo Local (Configura APIs)", "warn");
-    applyProfileTheme();
-    updateAlertsBadge();
+    refreshActiveProfileUi();
     return;
   }
   try {
     setStatus("Sincronizando nube...");
-    const res = await fetch(`https://api.github.com/gists/${gistId}`, {
-      headers: { Authorization: `Bearer ${githubToken}`, Accept: "application/vnd.github+json" }
-    });
-    if (!res.ok) throw new Error("Error leyendo Gist");
-    const data = await res.json();
-    const file = data.files["terminal_data.json"];
-    if (file && file.content) {
-      const parsed = JSON.parse(file.content);
-      if (parsed.perfil_1 && parsed.perfil_2) {
-        state.cloudData = parsed;
-        localStorage.setItem("tv_cloud_cache", JSON.stringify(state.cloudData));
-      }
-    }
+    await pullProfilesFromCloud({ force: true });
     setStatus(`Nube OK (${getCurrentProfile().name})`, "ok");
-    applyProfileTheme();
-    updateAlertsBadge();
-    renderWatchlist();
-    syncIndicatorSeries();
-    requestRedraw();
   } catch (err) {
     console.error(err);
     setStatus("Error Gist (usando caché local)", "warn");
-    applyProfileTheme();
-    updateAlertsBadge();
   }
+  refreshActiveProfileUi();
 }
 
 function scheduleCloudSave() {
-  localStorage.setItem("tv_cloud_cache", JSON.stringify(state.cloudData));
+  const pid = state.activeProfile;
+  if (state.cloudData[pid]) state.cloudData[pid]._updatedAt = Date.now();
+  state.dirtyProfiles.add(pid);
+  persistLocalCloudCache();
   clearTimeout(state.saveTimer);
   state.saveTimer = setTimeout(saveToGist, 1500);
 }
 
-async function saveToGist() {
-  const { gistId, githubToken } = state.apis;
-  if (!gistId || !githubToken) return;
+async function saveToGist({ all = false, keepalive = false } = {}) {
+  if (!hasCloudCredentials()) return;
+  if (state.saveInFlight) { state.saveQueued = true; return; }
+  clearTimeout(state.saveTimer);
+
+  const pids = (all ? PROFILE_IDS : [...state.dirtyProfiles]).filter(pid => state.cloudData[pid]);
+  if (!pids.length) {
+    setStatus(`Todo guardado (${getCurrentProfile().name})`, "ok");
+    return;
+  }
+
+  const files = {};
+  const sentStamps = {};
+  pids.forEach(pid => {
+    files[profileGistFile(pid)] = { content: JSON.stringify(state.cloudData[pid]) };
+    sentStamps[pid] = getProfileStamp(state.cloudData[pid]);
+  });
+  const body = JSON.stringify({ files });
+
+  state.saveInFlight = true;
   try {
     setStatus("Guardando...");
-    const res = await fetch(`https://api.github.com/gists/${gistId}`, {
+    const res = await fetch(`https://api.github.com/gists/${state.apis.gistId}`, {
       method: "PATCH",
-      headers: {
-        Authorization: `Bearer ${githubToken}`,
-        Accept: "application/vnd.github+json",
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        files: { "terminal_data.json": { content: JSON.stringify(state.cloudData, null, 2) } }
-      })
+      headers: gistHeaders({ "Content-Type": "application/json" }),
+      body,
+      // keepalive permite terminar el guardado al cerrar/ocultar la pestaña (límite 64 KB).
+      keepalive: keepalive && body.length < 60000
     });
-    if (!res.ok) throw new Error("Error guardando Gist");
+    if (!res.ok) throw new Error(`Error guardando Gist (${res.status})`);
+    // Solo se limpian los perfiles que no se volvieron a editar mientras se subían.
+    pids.forEach(pid => {
+      if (getProfileStamp(state.cloudData[pid]) === sentStamps[pid]) state.dirtyProfiles.delete(pid);
+    });
+    persistLocalCloudCache();
     setStatus(`Guardado (${getCurrentProfile().name})`, "ok");
   } catch (err) {
     console.error(err);
-    setStatus("Error al guardar en Gist", "warn");
+    setStatus("Error al guardar en Gist (se reintentará)", "warn");
+    state.saveTimer = setTimeout(saveToGist, 20000);
+  } finally {
+    state.saveInFlight = false;
+    if (state.saveQueued) {
+      state.saveQueued = false;
+      saveToGist();
+    }
   }
 }
 
 function getCurrentProfile() {
+  if (!state.cloudData[state.activeProfile]) {
+    state.cloudData[state.activeProfile] = createInitialCloudState()[state.activeProfile]
+      || createInitialCloudState().perfil_1;
+  }
   const p = state.cloudData[state.activeProfile];
   if (!p.chartType) p.chartType = "candles";
   if (!p.drawings) p.drawings = {};
@@ -687,21 +859,39 @@ const nyDateFormatter = new Intl.DateTimeFormat("en-US", {
   hour12: false
 });
 
-function getNyLocalParts(epochSec) {
-  const parts = nyDateFormatter.formatToParts(new Date(epochSec * 1000));
-  const map = {};
-  for (const p of parts) {
-    if (p.type !== "literal") map[p.type] = parseInt(p.value, 10);
+// El desfase de Nueva York respecto a UTC solo cambia en horas exactas (cambio de
+// horario de verano), así que se calcula una vez por hora UTC y se reutiliza.
+// Intl.formatToParts es lento; con esta caché la conversión es casi instantánea.
+const nyOffsetCache = new Map();
+
+function getNyOffsetSec(epochSec) {
+  const hourKey = Math.floor(epochSec / 3600);
+  let offsetSec = nyOffsetCache.get(hourKey);
+  if (offsetSec === undefined) {
+    const refSec = hourKey * 3600;
+    const parts = nyDateFormatter.formatToParts(new Date(refSec * 1000));
+    const map = {};
+    for (const p of parts) {
+      if (p.type !== "literal") map[p.type] = parseInt(p.value, 10);
+    }
+    const hour = map.hour === 24 ? 0 : map.hour;
+    const nyPseudoUtcSec = Math.floor(Date.UTC(map.year, map.month - 1, map.day, hour, map.minute, map.second) / 1000);
+    offsetSec = nyPseudoUtcSec - refSec;
+    if (nyOffsetCache.size > 200000) nyOffsetCache.clear();
+    nyOffsetCache.set(hourKey, offsetSec);
   }
-  const hour = map.hour === 24 ? 0 : map.hour;
-  const nyPseudoUtcSec = Math.floor(Date.UTC(map.year, map.month - 1, map.day, hour, map.minute, map.second) / 1000);
-  const offsetSec = nyPseudoUtcSec - epochSec;
+  return offsetSec;
+}
+
+function getNyLocalParts(epochSec) {
+  const offsetSec = getNyOffsetSec(epochSec);
+  const d = new Date((Math.floor(epochSec) + offsetSec) * 1000);
   return {
-    year: map.year,
-    month: map.month,
-    day: map.day,
-    hour,
-    minute: map.minute,
+    year: d.getUTCFullYear(),
+    month: d.getUTCMonth() + 1,
+    day: d.getUTCDate(),
+    hour: d.getUTCHours(),
+    minute: d.getUTCMinutes(),
     offsetSec
   };
 }
@@ -942,41 +1132,203 @@ function aggregateYearlyBars(monthlyBars) {
   return Array.from(byYear.values()).sort((a, b) => a.time - b.time);
 }
 
+// ---------------------------------------------------------------------------
+// CACHÉ DE VELAS (memoria + IndexedDB del navegador)
+// Datos de mercado compartidos por ambos perfiles (no son datos de usuario).
+//  - "raw|..."  : velas de origen que usan los descargadores para pedir solo lo nuevo.
+//  - "view|..." : velas finales que se pintan al instante al abrir un símbolo.
+// ---------------------------------------------------------------------------
+const FULL_REFRESH_MS = 6 * 60 * 60 * 1000; // historial completo como mucho cada 6 h (splits, correcciones)
+
+const CACHE_DB_NAME = "tv_terminal_cache";
+const CACHE_DB_STORES = ["bars", "intrabar"];
+let cacheDbPromise = null;
+
+function openCacheDb() {
+  if (!("indexedDB" in window)) return Promise.resolve(null);
+  if (!cacheDbPromise) {
+    cacheDbPromise = new Promise(resolve => {
+      try {
+        const req = indexedDB.open(CACHE_DB_NAME, 2);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          CACHE_DB_STORES.forEach(name => {
+            if (!db.objectStoreNames.contains(name)) {
+              db.createObjectStore(name, { keyPath: "key" }).createIndex("savedAt", "savedAt");
+            }
+          });
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+        req.onblocked = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+  return cacheDbPromise;
+}
+
+function createCacheStore(STORE, { MAX_DB_ENTRIES = 400, MAX_MEM_ENTRIES = 120 } = {}) {
+  const mem = new Map();
+  let writes = 0;
+  const openDb = openCacheDb;
+
+  function remember(key, entry) {
+    mem.delete(key);
+    mem.set(key, entry);
+    if (mem.size > MAX_MEM_ENTRIES) mem.delete(mem.keys().next().value);
+  }
+
+  function peek(key) {
+    const entry = mem.get(key);
+    if (entry) remember(key, entry);
+    return entry || null;
+  }
+
+  async function get(key) {
+    const hit = peek(key);
+    if (hit) return hit;
+    const db = await openDb();
+    if (!db) return null;
+    return new Promise(resolve => {
+      try {
+        const req = db.transaction(STORE, "readonly").objectStore(STORE).get(key);
+        req.onsuccess = () => {
+          const entry = req.result || null;
+          if (entry) remember(key, entry);
+          resolve(entry);
+        };
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+
+  function prune(db) {
+    try {
+      const os = db.transaction(STORE, "readwrite").objectStore(STORE);
+      const countReq = os.count();
+      countReq.onsuccess = () => {
+        let excess = countReq.result - MAX_DB_ENTRIES;
+        if (excess <= 0) return;
+        os.index("savedAt").openCursor().onsuccess = ev => {
+          const cur = ev.target.result;
+          if (!cur || excess <= 0) return;
+          cur.delete();
+          excess--;
+          cur.continue();
+        };
+      };
+    } catch { /* sin espacio o base cerrada: se ignora */ }
+  }
+
+  async function put(key, bars, extra = {}) {
+    const entry = { key, bars, savedAt: Date.now(), ...extra };
+    remember(key, entry);
+    const db = await openDb();
+    if (!db) return entry;
+    try {
+      db.transaction(STORE, "readwrite").objectStore(STORE).put(entry);
+    } catch { /* cuota llena: la caché en memoria sigue funcionando */ }
+    if (++writes % 25 === 0) prune(db);
+    return entry;
+  }
+
+  return { get, peek, put };
+}
+
+const BarStore = createCacheStore("bars", { MAX_DB_ENTRIES: 400, MAX_MEM_ENTRIES: 120 });
+
+function mergeBarsByTime(baseBars, newBars) {
+  const map = new Map();
+  baseBars.forEach(b => map.set(b.time, b));
+  newBars.forEach(b => map.set(b.time, b));
+  return Array.from(map.values()).sort((a, b) => a.time - b.time);
+}
+
+function parseBinanceKline(k) {
+  return {
+    time: Math.floor(k[0] / 1000),
+    open: parseFloat(k[1]), high: parseFloat(k[2]),
+    low: parseFloat(k[3]), close: parseFloat(k[4]), volume: parseFloat(k[5]),
+    takerBuyVol: parseFloat(k[9]) // volumen comprador agresor (lo usa el CVD)
+  };
+}
+
+async function fetchBinanceKlinesPage(symbol, interval, extraParams) {
+  const qs = `symbol=${symbol}&interval=${interval}&limit=1000${extraParams}`;
+  let res = await fetch(`https://api.binance.com/api/v3/klines?${qs}`);
+  if (!res.ok) res = await fetch(`https://fapi.binance.com/fapi/v1/klines?${qs}`);
+  if (!res.ok) return null;
+  return res.json();
+}
+
 async function fetchCryptoBars(symbol, tf) {
   const interval = mapTimeframeBinance(tf);
   const pages = tf === "1Y" ? 1 : (["1m", "5m", "15m", "30m", "1h", "4h"].includes(tf) ? 3 : 2);
-  let allRaw = [];
-  let endTime = Date.now();
+  const rawKey = `raw|crypto|${symbol}|${tf}`;
+  const ivMs = getTimeframeSeconds(tf) * 1000;
+  const fixedInterval = !["1M", "1Y"].includes(tf);
 
-  for (let p = 0; p < pages; p++) {
-    let url = `https://api.binance.com/api/v3/klines?symbol=${symbol}&interval=${interval}&endTime=${endTime}&limit=1000`;
-    let res = await fetch(url);
-    if (!res.ok) {
-      url = `https://fapi.binance.com/fapi/v1/klines?symbol=${symbol}&interval=${interval}&endTime=${endTime}&limit=1000`;
-      res = await fetch(url);
+  // 1) Incremental: si hay caché reciente, solo se piden las velas nuevas.
+  const cached = tf !== "1Y" ? await BarStore.get(rawKey) : null;
+  if (cached && cached.bars.length && Date.now() - (cached.fullAt || 0) < FULL_REFRESH_MS) {
+    const lastT = cached.bars[cached.bars.length - 1].time;
+    const raw = await fetchBinanceKlinesPage(symbol, interval, `&startTime=${lastT * 1000}`);
+    if (raw && raw.length < 1000) {
+      let bars = mergeBarsByTime(cached.bars, raw.map(parseBinanceKline));
+      if (bars.length > pages * 1000) bars = bars.slice(-pages * 1000);
+      BarStore.put(rawKey, bars, { fullAt: cached.fullAt });
+      return bars.slice();
     }
-    if (!res.ok) break;
-    const raw = await res.json();
-    if (!raw.length) break;
-    allRaw = raw.concat(allRaw);
-    endTime = raw[0][0] - 1;
-    if (raw.length < 1000) break;
   }
 
-  const map = new Map();
-  allRaw.forEach(k => {
-    const t = Math.floor(k[0] / 1000);
-    map.set(t, {
-      time: t,
-      open: parseFloat(k[1]), high: parseFloat(k[2]),
-      low: parseFloat(k[3]), close: parseFloat(k[4]), volume: parseFloat(k[5])
-    });
-  });
+  // 2) Descarga completa: con intervalo fijo las páginas se piden en paralelo.
+  let allRaw = [];
+  if (fixedInterval) {
+    const now = Date.now();
+    const results = await Promise.all(
+      Array.from({ length: pages }, (_, p) =>
+        fetchBinanceKlinesPage(symbol, interval, `&endTime=${now - p * 1000 * ivMs}`).catch(() => null)
+      )
+    );
+    results.forEach(raw => { if (raw && raw.length) allRaw = allRaw.concat(raw); });
+  } else {
+    let endTime = Date.now();
+    for (let p = 0; p < pages; p++) {
+      const raw = await fetchBinanceKlinesPage(symbol, interval, `&endTime=${endTime}`);
+      if (!raw || !raw.length) break;
+      allRaw = raw.concat(allRaw);
+      endTime = raw[0][0] - 1;
+      if (raw.length < 1000) break;
+    }
+  }
 
-  const bars = Array.from(map.values()).sort((a, b) => a.time - b.time);
-  return tf === "1Y" ? aggregateYearlyBars(bars) : bars;
+  const bars = mergeBarsByTime([], allRaw.map(parseBinanceKline));
+  if (!bars.length) return [];
+  if (tf === "1Y") return aggregateYearlyBars(bars);
+  BarStore.put(rawKey, bars, { fullAt: Date.now() });
+  return bars.slice();
 }
 
+// Límite de Alpaca (plan gratuito: ~200 peticiones/min). Si responde 429, todas las
+// descargas de Alpaca esperan a que pase la pausa en lugar de seguir fallando.
+const alpacaRate = { backoffUntil: 0 };
+
+function noteAlpacaRateLimit(res) {
+  const retryAfter = parseInt(res.headers.get("Retry-After") || "", 10);
+  const waitMs = Number.isFinite(retryAfter) ? retryAfter * 1000 : 20000;
+  alpacaRate.backoffUntil = Math.max(alpacaRate.backoffUntil, Date.now() + waitMs);
+}
+
+async function waitForAlpacaSlot() {
+  const waitMs = alpacaRate.backoffUntil - Date.now();
+  if (waitMs > 0) await new Promise(r => setTimeout(r, Math.min(waitMs, 30000)));
+}
+
+// partial=true indica que una página intermedia falló: los datos están incompletos.
 async function fetchAlpacaFeedPaginated(symbol, alpacaTf, startIso, endIso, feed, headers, maxPages = 6) {
   const collected = [];
   let pageToken = null;
@@ -984,10 +1336,12 @@ async function fetchAlpacaFeedPaginated(symbol, alpacaTf, startIso, endIso, feed
     let url = `https://data.alpaca.markets/v2/stocks/${encodeURIComponent(symbol)}/bars?timeframe=${alpacaTf}&start=${startIso}&end=${endIso}&limit=10000&sort=desc&feed=${feed}&adjustment=split`;
     if (pageToken) url += `&page_token=${encodeURIComponent(pageToken)}`;
 
+    await waitForAlpacaSlot();
     const res = await fetch(url, { headers });
     if (!res.ok) {
+      if (res.status === 429) noteAlpacaRateLimit(res);
       if (page === 0) return { ok: false, status: res.status, bars: [] };
-      break;
+      return { ok: true, partial: true, status: res.status, bars: collected };
     }
     const json = await res.json();
     (json.bars || []).forEach(b => {
@@ -1034,29 +1388,78 @@ async function fetchAlpacaHybridBars(symbol, tf) {
   };
   const maxPages = pagesByTf[tf] || 2;
   const startDate = new Date(now.getTime() - (daysBackMap[tf] || 730) * 86400 * 1000);
+  const oldestAllowedSec = Math.floor(startDate.getTime() / 1000);
+  const rawKey = `raw|stock|${symbol}|${tf}`;
 
-  const [iexResult, sipResult] = await Promise.all([
-    fetchAlpacaFeedPaginated(symbol, alpacaTf, startDate.toISOString(), now.toISOString(), "iex", headers, maxPages),
-    fetchAlpacaFeedPaginated(symbol, alpacaTf, startDate.toISOString(), cutoff16m.toISOString(), "sip", headers, maxPages)
-  ]);
+  // El último precio (snapshot) se pide a la vez que las velas, no al final.
+  const snapPromise = fetch(`https://data.alpaca.markets/v2/stocks/${encodeURIComponent(symbol)}/snapshot?feed=iex`, { headers })
+    .then(r => (r.ok ? r.json() : null))
+    .catch(() => null);
 
-  if (!iexResult.ok && !sipResult.ok) {
-    throw new Error(`Alpaca error (${iexResult.status || sipResult.status})`);
+  // Une IEX (hasta ahora) con SIP (hasta hace 16 min): SIP reemplaza a IEX donde existe.
+  const mergeFeeds = (baseBars, iexBars, sipBars) => {
+    const map = new Map();
+    baseBars.forEach(b => map.set(b.time, b));
+    iexBars.forEach(b => map.set(b.time, b));
+    sipBars.forEach(b => { if (b.time >= oldestAllowedSec) map.set(b.time, b); });
+    return Array.from(map.values())
+      .filter(b => b.time >= oldestAllowedSec)
+      .sort((a, b) => a.time - b.time);
+  };
+
+  let rawBars = null;
+
+  // 1) Incremental: con caché reciente se piden solo los 2 últimos días
+  //    (así las velas que eran solo IEX se reemplazan por SIP completo).
+  const cached = await BarStore.get(rawKey);
+  if (cached && cached.bars.length && Date.now() - (cached.fullAt || 0) < FULL_REFRESH_MS) {
+    const incStart = new Date((cached.bars[cached.bars.length - 1].time - 2 * 86400) * 1000);
+    const [iexInc, sipInc] = await Promise.all([
+      fetchAlpacaFeedPaginated(symbol, alpacaTf, incStart.toISOString(), now.toISOString(), "iex", headers, 3),
+      fetchAlpacaFeedPaginated(symbol, alpacaTf, incStart.toISOString(), cutoff16m.toISOString(), "sip", headers, 3)
+    ]);
+    if (!iexInc.ok || iexInc.partial || !sipInc.ok || sipInc.partial) {
+      // Sin datos completos no se toca la caché; el gráfico sigue mostrando la guardada.
+      throw new Error(`Alpaca error (${iexInc.status || sipInc.status || "parcial"})`);
+    }
+    rawBars = mergeFeeds(cached.bars, iexInc.bars, sipInc.bars);
+    BarStore.put(rawKey, rawBars, { fullAt: cached.fullAt });
   }
 
-  const map = new Map();
-  iexResult.bars.forEach(b => map.set(b.time, b));
+  // 2) Descarga completa: el rango se parte en tramos que se piden en paralelo.
+  if (!rawBars) {
+    const spanDays = (now.getTime() - startDate.getTime()) / 86400000;
+    const chunks = spanDays > 60 ? 3 : 1;
+    const fetchFeedChunked = async (endDate, feed) => {
+      const startMs = startDate.getTime();
+      const step = (endDate.getTime() - startMs) / chunks;
+      const parts = await Promise.all(Array.from({ length: chunks }, (_, i) => {
+        const s = new Date(startMs + step * i);
+        const e = new Date(i === chunks - 1 ? endDate.getTime() : startMs + step * (i + 1));
+        return fetchAlpacaFeedPaginated(symbol, alpacaTf, s.toISOString(), e.toISOString(), feed, headers, maxPages);
+      }));
+      return {
+        ok: parts.some(p => p.ok),
+        complete: parts.every(p => p.ok && !p.partial),
+        status: (parts.find(p => !p.ok || p.partial) || {}).status,
+        bars: parts.flatMap(p => p.bars)
+      };
+    };
+    const [iexResult, sipResult] = await Promise.all([
+      fetchFeedChunked(now, "iex"),
+      fetchFeedChunked(cutoff16m, "sip")
+    ]);
 
-  if (sipResult.bars.length > 0) {
-    const oldestAllowedSec = Math.floor(startDate.getTime() / 1000);
-    sipResult.bars.forEach(b => {
-      if (b.time >= oldestAllowedSec) {
-        map.set(b.time, b);
-      }
-    });
+    if (!iexResult.ok && !sipResult.ok) {
+      throw new Error(`Alpaca error (${iexResult.status || sipResult.status})`);
+    }
+    rawBars = mergeFeeds([], iexResult.bars, sipResult.bars);
+    // Solo un historial completo se guarda; si faltó algún tramo se muestra lo que
+    // llegó y la próxima carga vuelve a pedirlo entero.
+    if (iexResult.complete && sipResult.complete) BarStore.put(rawKey, rawBars, { fullAt: Date.now() });
   }
 
-  let sorted = Array.from(map.values()).sort((a, b) => a.time - b.time);
+  let sorted = rawBars.slice();
 
   if (tf === "1h" || tf === "4h") {
     sorted = aggregateStockSessionBars(sorted, tf);
@@ -1065,16 +1468,17 @@ async function fetchAlpacaHybridBars(symbol, tf) {
   }
 
   try {
-    const snapRes = await fetch(`https://data.alpaca.markets/v2/stocks/${encodeURIComponent(symbol)}/snapshot?feed=iex`, { headers });
-    if (snapRes.ok && sorted.length) {
-      const snap = await snapRes.json();
+    const snap = await snapPromise;
+    if (snap && sorted.length) {
       const lt = snap?.latestTrade;
       if (lt && lt.p && lt.t) {
         const tradeSec = Math.floor(new Date(lt.t).getTime() / 1000);
         const bucketStart = ["30m", "1h", "4h"].includes(tf)
           ? getTradingViewEthStockBucket(tradeSec, tf).start
           : Math.floor(tradeSec / getTimeframeSeconds(tf)) * getTimeframeSeconds(tf);
-        const lastBar = sorted[sorted.length - 1];
+        // Copia de la última vela: no se modifica la vela guardada en caché.
+        const lastBar = { ...sorted[sorted.length - 1] };
+        sorted[sorted.length - 1] = lastBar;
 
         if (bucketStart === lastBar.time) {
           lastBar.close = lt.p;
@@ -1196,41 +1600,190 @@ function upsertLiveBar(bar) {
   candleSeries.update(bar);
   lineSeries.update({ time: bar.time, value: bar.close });
   evaluatePriceAlerts(state.symbol, bar.close);
-  recomputeAllIndicators();
+  scheduleLiveIndicatorRecompute();
+  requestRedraw();
+}
+
+// Con mucho flujo llegan decenas de operaciones por segundo: la vela se mueve al
+// instante, pero las medias y el volumen se recalculan como mucho 4 veces por segundo.
+let liveIndicatorTimer = null;
+function scheduleLiveIndicatorRecompute() {
+  if (liveIndicatorTimer) return;
+  liveIndicatorTimer = setTimeout(() => {
+    liveIndicatorTimer = null;
+    recomputeAllIndicators();
+    requestRedraw();
+  }, 250);
+}
+
+function getViewCacheKey(route, tf) {
+  return `view|${route.type}|${route.query}|${tf}`;
+}
+
+function fetchFinalBars(route, tf) {
+  return route.type === "crypto"
+    ? fetchCryptoBars(route.query, tf)
+    : fetchAlpacaHybridBars(route.query, tf);
+}
+
+// Pinta las velas en el gráfico. Con preserveView mantiene la posición del zoom
+// (se usa al reemplazar las velas de caché por las recién descargadas).
+function applyBarsToChart(bars, { resetZoom = false, preserveView = false, fresh = true } = {}) {
+  let keepFromEnd = null;
+  if (preserveView && state.candles.length) {
+    const lr = chart.timeScale().getVisibleLogicalRange();
+    if (lr) keepFromEnd = { from: state.candles.length - lr.from, to: state.candles.length - lr.to };
+  }
+
+  state.candles = bars;
+  candleSeries.setData(bars);
+  lineSeries.setData(bars.map(b => ({ time: b.time, value: b.close })));
+  // Las alertas solo se evalúan con datos frescos, nunca con la caché.
+  if (fresh && bars.length) evaluatePriceAlerts(state.symbol, bars[bars.length - 1].close);
+
+  if (keepFromEnd) {
+    chart.timeScale().setVisibleLogicalRange({ from: bars.length - keepFromEnd.from, to: bars.length - keepFromEnd.to });
+  } else if (resetZoom) {
+    centerChartView();
+  }
+  if (!preserveView) selectDrawing(null);
+  syncIndicatorSeries();
   requestRedraw();
 }
 
 async function loadChartData(resetZoom = true) {
-  const route = resolveSymbolRouting(state.symbol);
-  document.getElementById("topSymbolText").textContent = state.symbol;
-  document.getElementById("hudSymbol").textContent = state.symbol;
-  document.getElementById("hudTf").textContent = state.timeframe;
+  const sym = state.symbol;
+  const tf = state.timeframe;
+  const route = resolveSymbolRouting(sym);
+  const reqId = ++state.loadSeq;
+  const isCurrent = () => reqId === state.loadSeq;
+
+  document.getElementById("topSymbolText").textContent = sym;
+  document.getElementById("hudSymbol").textContent = sym;
+  document.getElementById("hudTf").textContent = tf;
   document.getElementById("hudFeed").textContent = route.label;
 
+  const viewKey = getViewCacheKey(route, tf);
+  state.activeLoads++;
+  let shownFromCache = false;
   try {
-    setStatus(`Cargando ${state.symbol}...`);
-    const bars = route.type === "crypto"
-      ? await fetchCryptoBars(route.query, state.timeframe)
-      : await fetchAlpacaHybridBars(route.query, state.timeframe);
-
-    state.candles = bars;
-    candleSeries.setData(bars);
-    lineSeries.setData(bars.map(b => ({ time: b.time, value: b.close })));
-    if (bars.length) {
-      evaluatePriceAlerts(state.symbol, bars[bars.length - 1].close);
+    // 1) Pintado instantáneo desde la caché (memoria o IndexedDB).
+    const cached = BarStore.peek(viewKey) || await BarStore.get(viewKey);
+    if (!isCurrent()) return;
+    if (cached && cached.bars.length) {
+      applyBarsToChart(cached.bars.slice(), { resetZoom, fresh: false });
+      shownFromCache = true;
+      setStatus(`${sym} (${cached.bars.length} velas · actualizando...)`);
+    } else {
+      setStatus(`Cargando ${sym}...`);
     }
-    if (resetZoom) centerChartView();
 
-    selectDrawing(null);
-    syncIndicatorSeries();
-    requestRedraw();
+    // 2) Datos frescos (incrementales si ya había caché).
+    const bars = await fetchFinalBars(route, tf);
+    if (!isCurrent()) return; // el usuario ya cambió de símbolo/temporalidad
+    if (!bars.length && shownFromCache) throw new Error("La fuente no devolvió velas");
+    BarStore.put(viewKey, bars.slice());
+    applyBarsToChart(bars, { resetZoom: resetZoom && !shownFromCache, preserveView: shownFromCache });
     connectLiveStream(route);
-    setStatus(`${state.symbol} (${bars.length} velas)`, "ok");
+    setStatus(`${sym} (${bars.length} velas)`, "ok");
   } catch (err) {
+    if (!isCurrent()) return;
     console.error(err);
-    setStatus(err.message, "warn");
+    setStatus(shownFromCache ? `${sym} (caché · ${err.message})` : err.message, "warn");
+  } finally {
+    state.activeLoads--;
+    schedulePrefetch();
   }
 }
+
+// ---------------------------------------------------------------------------
+// PRECARGA EN SEGUNDO PLANO
+// Mientras la terminal está visible y sin cargas del usuario, descarga (de a uno
+// y con pausas para respetar los límites de Alpaca/Binance) las temporalidades
+// habituales del símbolo actual y los símbolos de las watchlists del perfil.
+// ---------------------------------------------------------------------------
+const PREFETCH_MAX_AGE_MS = 10 * 60 * 1000;
+const PREFETCH_COMMON_TFS = ["15m", "1h", "4h", "1D"];
+const prefetchState = { timer: null, running: false, gen: 0, restart: false, inflight: new Map() };
+
+const sleepMs = ms => new Promise(r => setTimeout(r, ms));
+
+function prefetchSymbol(sym, tf, maxAgeMs = PREFETCH_MAX_AGE_MS) {
+  const route = resolveSymbolRouting(sym);
+  if (route.type === "stock" && !state.apis.alpacaKey) return Promise.resolve();
+  const viewKey = getViewCacheKey(route, tf);
+  if (prefetchState.inflight.has(viewKey)) return prefetchState.inflight.get(viewKey);
+
+  const job = (async () => {
+    const existing = await BarStore.get(viewKey);
+    if (existing && Date.now() - existing.savedAt < maxAgeMs) return;
+    const bars = await fetchFinalBars(route, tf);
+    if (bars.length) BarStore.put(viewKey, bars.slice());
+  })().finally(() => prefetchState.inflight.delete(viewKey));
+
+  prefetchState.inflight.set(viewKey, job);
+  return job;
+}
+
+function buildPrefetchQueue() {
+  const prof = getCurrentProfile();
+  const tf = state.timeframe;
+  const items = [];
+  const seen = new Set();
+  const add = (sym, itemTf) => {
+    const k = `${sym}|${itemTf}`;
+    if (seen.has(k) || (sym === state.symbol && itemTf === tf)) return;
+    seen.add(k);
+    items.push({ sym, tf: itemTf });
+  };
+  PREFETCH_COMMON_TFS.forEach(t => add(state.symbol, t));
+  (prof.watchlists[state.activeCategory] || []).forEach(sym => add(sym, tf));
+  Object.entries(prof.watchlists || {}).forEach(([cat, list]) => {
+    if (cat !== state.activeCategory) (list || []).forEach(sym => add(sym, tf));
+  });
+  return items;
+}
+
+function schedulePrefetch(delay = 2500) {
+  prefetchState.gen++; // la cola en curso se detiene y se rearma con el contexto nuevo
+  clearTimeout(prefetchState.timer);
+  prefetchState.timer = setTimeout(runPrefetchQueue, delay);
+}
+
+async function runPrefetchQueue() {
+  if (prefetchState.running) { prefetchState.restart = true; return; }
+  prefetchState.running = true;
+  const gen = prefetchState.gen;
+  try {
+    for (const item of buildPrefetchQueue()) {
+      if (gen !== prefetchState.gen || document.visibilityState !== "visible") break;
+      // Prioridad: el gráfico abierto y sus perfiles (SVP/TPO/FRVP) van antes que la precarga.
+      while (state.activeLoads > 0 || intrabar.active > 0 || intrabar.queue.length > 0 || alpacaRate.backoffUntil > Date.now()) {
+        await sleepMs(500);
+        if (gen !== prefetchState.gen) break;
+      }
+      if (gen !== prefetchState.gen) break;
+      try {
+        await prefetchSymbol(item.sym, item.tf);
+      } catch (err) {
+        // Límite de peticiones alcanzado: pausa larga antes de seguir.
+        if (String(err && err.message).includes("429")) await sleepMs(60000);
+      }
+      // Acciones: pausa larga para quedar muy por debajo del límite de Alpaca.
+      await sleepMs(resolveSymbolRouting(item.sym).type === "crypto" ? 300 : 4000);
+    }
+  } finally {
+    prefetchState.running = false;
+    if (prefetchState.restart) {
+      prefetchState.restart = false;
+      schedulePrefetch();
+    }
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") schedulePrefetch(4000);
+});
 
 function centerChartView() {
   chart.priceScale("right").applyOptions({
@@ -1893,6 +2446,353 @@ async function ensureSessionSubBars(startSec, endSec) {
   }
 }
 
+// ============================================================================
+// 10b. MOTOR INTRABAR PARA SVP / TPO / FRVP
+// Fuente de datos fina para los perfiles de volumen, al estilo de TradingView:
+//  - Velas de 1 minuto (o 5m / 15m / 1h si el rango es muy largo), SIP+IEX en
+//    acciones y Binance en cripto. Se guardan por tramos en IndexedDB: los tramos
+//    cerrados no se vuelven a descargar nunca.
+//  - Ticks en vivo (cada operación del WebSocket) registrados por minuto: en los
+//    minutos cubiertos, el volumen se reparte según los precios reales operados.
+//  - Cada perfil se memoriza y solo se recalcula si cambian sus datos o su config.
+// ============================================================================
+const INTRABAR_RES = [
+  { id: "1m", sec: 60, bin: "1m", alp: "1Min", chunkSec: 86400 },
+  { id: "5m", sec: 300, bin: "5m", alp: "5Min", chunkSec: 7 * 86400 },
+  { id: "15m", sec: 900, bin: "15m", alp: "15Min", chunkSec: 30 * 86400 },
+  { id: "1h", sec: 3600, bin: "1h", alp: "1Hour", chunkSec: 120 * 86400 }
+];
+const INTRABAR_MAX_BARS = 45000;
+const INTRABAR_MAX_CHUNKS_PER_RANGE = 400;
+const INTRABAR_REFRESH_MS = 60000;
+const INTRABAR_MAX_PARALLEL = 4;
+const IntrabarStore = createCacheStore("intrabar", { MAX_DB_ENTRIES: 900, MAX_MEM_ENTRIES: 60 });
+
+const intrabar = {
+  chunks: new Map(),       // clave de tramo -> { bars, final, fetchedAt, v }
+  pending: new Set(),      // tramos en descarga
+  failedUntil: new Map(),  // tramos con error: no reintentar hasta esta hora
+  queue: [],               // descargas en espera (límite de paralelismo)
+  active: 0,
+  ticks: new Map(),        // minuto (epoch s) -> Map(precio -> volumen)
+  tickVersion: 0,
+  liveQuery: null,
+  liveSince: Infinity      // primer minuto cubierto por completo con ticks
+};
+
+function pickIntrabarRes(spanSec, routeType, maxResSec = Infinity) {
+  const density = routeType === "crypto" ? 1 : 0.5; // acciones: ~16 h de mercado al día, 5 días
+  let pick = INTRABAR_RES[0];
+  for (const r of INTRABAR_RES) {
+    if (r.sec > maxResSec) break;
+    pick = r;
+    if ((spanSec / r.sec) * density <= INTRABAR_MAX_BARS) return r;
+  }
+  return pick;
+}
+
+// "v2": invalida los tramos guardados por la versión anterior (podían estar vacíos
+// por un error de límite de Alpaca y producir perfiles incompletos).
+function intrabarChunkKey(route, res, chunkId) {
+  return `v2|${route.type}|${route.query}|${res.id}|${chunkId}`;
+}
+
+function setIntrabarChunk(key, bars, final, fetchedAt) {
+  const prev = intrabar.chunks.get(key);
+  intrabar.chunks.delete(key);
+  intrabar.chunks.set(key, { bars, final, fetchedAt, v: (prev ? prev.v : 0) + 1 });
+  // Límite de memoria: se descartan los tramos usados hace más tiempo.
+  while (intrabar.chunks.size > 300) intrabar.chunks.delete(intrabar.chunks.keys().next().value);
+  requestRedraw();
+}
+
+async function fetchIntrabarCrypto(symbol, res, startSec, endSec) {
+  const startMs = startSec * 1000;
+  const endMs = Math.min(endSec * 1000, Date.now()) - 1;
+  if (endMs <= startMs) return [];
+  const perPageMs = 1000 * res.sec * 1000;
+  const pages = Math.ceil((endMs - startMs) / perPageMs);
+  const results = await Promise.all(Array.from({ length: pages }, (_, p) => {
+    const s = startMs + p * perPageMs;
+    const e = Math.min(endMs, s + perPageMs - 1);
+    return fetchBinanceKlinesPage(symbol, res.bin, `&startTime=${s}&endTime=${e}`).catch(() => null);
+  }));
+  if (results.some(r => r === null)) return null;
+  return mergeBarsByTime([], results.flat().map(parseBinanceKline));
+}
+
+async function fetchIntrabarStock(symbol, res, startSec, endSec) {
+  if (!state.apis.alpacaKey) return null;
+  const headers = { "APCA-API-KEY-ID": state.apis.alpacaKey, "APCA-API-SECRET-KEY": state.apis.alpacaSecret };
+  const nowMs = Date.now();
+  const startMs = startSec * 1000;
+  const endMs = Math.min(endSec * 1000, nowMs);
+  if (endMs <= startMs) return [];
+  const cutoffMs = nowMs - 16 * 60 * 1000; // SIP (todo el mercado) llega con 16 min de retraso
+  const empty = Promise.resolve({ ok: true, bars: [] });
+  const sipEnd = Math.min(endMs, cutoffMs);
+  const sipP = sipEnd > startMs
+    ? fetchAlpacaFeedPaginated(symbol, res.alp, new Date(startMs).toISOString(), new Date(sipEnd).toISOString(), "sip", headers, 4)
+    : empty;
+  // IEX solo cubre el tramo reciente que SIP todavía no tiene.
+  const iexStart = Math.max(startMs, cutoffMs - 30 * 60 * 1000);
+  const iexP = endMs > iexStart
+    ? fetchAlpacaFeedPaginated(symbol, res.alp, new Date(iexStart).toISOString(), new Date(endMs).toISOString(), "iex", headers, 2)
+    : empty;
+  const [sip, iex] = await Promise.all([sipP, iexP]);
+  // Si cualquiera de los dos feeds pedidos falló (o quedó a medias), el tramo NO es
+  // válido: se reintenta más tarde. Nunca se guarda un tramo incompleto.
+  if (!sip.ok || sip.partial || !iex.ok || iex.partial) return null;
+  return mergeBarsByTime(iex.bars, sip.bars);
+}
+
+// ¿El tramo cae entero en fin de semana en Nueva York? (sin mercado: vacío es normal)
+function isNyWeekendChunk(startSec, endSec) {
+  for (let t = startSec; t < endSec; t += 3600) {
+    const ny = getNyLocalParts(t);
+    const dow = new Date(Date.UTC(ny.year, ny.month - 1, ny.day)).getUTCDay();
+    if (dow !== 0 && dow !== 6) return false;
+  }
+  return true;
+}
+
+function pumpIntrabarQueue() {
+  while (intrabar.active < INTRABAR_MAX_PARALLEL && intrabar.queue.length) {
+    const job = intrabar.queue.shift();
+    intrabar.active++;
+    job().finally(() => {
+      intrabar.active--;
+      pumpIntrabarQueue();
+    });
+  }
+}
+
+function requestIntrabarChunk(route, res, chunkId) {
+  const key = intrabarChunkKey(route, res, chunkId);
+  const mem = intrabar.chunks.get(key);
+  const now = Date.now();
+  if (mem && (mem.final || now - mem.fetchedAt < INTRABAR_REFRESH_MS)) return;
+  if (intrabar.pending.has(key) || (intrabar.failedUntil.get(key) || 0) > now) return;
+  if (route.type === "stock" && !state.apis.alpacaKey) return;
+
+  intrabar.pending.add(key);
+  intrabar.queue.push(async () => {
+    try {
+      if (!mem) {
+        const stored = await IntrabarStore.get(key);
+        if (stored && stored.final) {
+          setIntrabarChunk(key, stored.bars, true, stored.savedAt);
+          return;
+        }
+      }
+      const startSec = chunkId * res.chunkSec;
+      const endSec = startSec + res.chunkSec;
+      const bars = route.type === "crypto"
+        ? await fetchIntrabarCrypto(route.query, res, startSec, endSec)
+        : await fetchIntrabarStock(route.query, res, startSec, endSec);
+      if (!bars) {
+        // Reintento pronto: si fue por el límite de Alpaca, waitForAlpacaSlot ya espera lo necesario.
+        intrabar.failedUntil.set(key, Date.now() + 5000);
+        return;
+      }
+      // Un tramo es definitivo cuando ya terminó (y SIP ya cubrió todo su rango).
+      const settleSec = route.type === "crypto" ? 120 : 20 * 60;
+      let final = endSec < Date.now() / 1000 - settleSec;
+      // Un día hábil sin ninguna vela es sospechoso (feriado o fallo silencioso): se
+      // usa pero no se guarda como definitivo, así se vuelve a comprobar más tarde.
+      if (final && !bars.length && !(route.type === "stock" && isNyWeekendChunk(startSec, endSec))) final = false;
+      setIntrabarChunk(key, bars, final, Date.now());
+      if (final) IntrabarStore.put(key, bars, { final: true });
+    } catch (err) {
+      console.warn("Intrabar:", err);
+      intrabar.failedUntil.set(key, Date.now() + 30000);
+    } finally {
+      intrabar.pending.delete(key);
+    }
+  });
+  pumpIntrabarQueue();
+}
+
+// Devuelve los tramos que cubren [startSec, endSec) y una firma que cambia
+// solo cuando cambian sus datos. complete=false si falta alguno por descargar.
+function getIntrabarRange(route, res, startSec, endSec) {
+  const c0 = Math.floor(startSec / res.chunkSec);
+  const c1 = Math.floor((endSec - 1) / res.chunkSec);
+  if (c1 < c0 || c1 - c0 > INTRABAR_MAX_CHUNKS_PER_RANGE) return null;
+  let sig = res.id;
+  let complete = true;
+  const parts = [];
+  for (let c = c0; c <= c1; c++) {
+    requestIntrabarChunk(route, res, c);
+    const ch = intrabar.chunks.get(intrabarChunkKey(route, res, c));
+    if (!ch) {
+      complete = false;
+      continue;
+    }
+    sig += `|${c}:${ch.v}`;
+    parts.push(ch.bars);
+  }
+  return { complete, sig, parts, res };
+}
+
+function lowerBoundByTime(bars, t) {
+  let lo = 0, hi = bars.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (bars[mid].time < t) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function sliceBarsByTime(parts, startSec, endSec) {
+  const out = [];
+  parts.forEach(bars => {
+    const i0 = lowerBoundByTime(bars, startSec);
+    const i1 = lowerBoundByTime(bars, endSec);
+    for (let i = i0; i < i1; i++) out.push(bars[i]);
+  });
+  return out;
+}
+
+// Registra cada operación del WebSocket (cripto: Binance aggTrade; acciones: Alpaca).
+function recordIntrabarTick(routeType, query, tradeSec, price, qty) {
+  if (!(price > 0) || !(qty > 0) || !Number.isFinite(tradeSec)) return;
+  const minute = Math.floor(tradeSec / 60) * 60;
+  if (intrabar.liveQuery !== query) {
+    intrabar.liveQuery = query;
+    intrabar.ticks.clear();
+    intrabar.liveSince = minute + 60; // el minuto en curso puede estar incompleto
+  }
+  let m = intrabar.ticks.get(minute);
+  if (!m) {
+    m = new Map();
+    intrabar.ticks.set(minute, m);
+    const oldest = minute - 24 * 3600;
+    for (const t of intrabar.ticks.keys()) {
+      if (t >= oldest) break;
+      intrabar.ticks.delete(t);
+    }
+  }
+  m.set(price, (m.get(price) || 0) + qty);
+  intrabar.tickVersion++;
+
+  // Actualiza en memoria las velas finas del tramo en curso (sin esperar a la API).
+  const route = { type: routeType, query };
+  INTRABAR_RES.forEach(res => {
+    const key = intrabarChunkKey(route, res, Math.floor(tradeSec / res.chunkSec));
+    const ch = intrabar.chunks.get(key);
+    if (!ch || ch.final) return;
+    const bucket = Math.floor(tradeSec / res.sec) * res.sec;
+    const last = ch.bars[ch.bars.length - 1];
+    if (last && last.time === bucket) {
+      ch.bars[ch.bars.length - 1] = {
+        ...last,
+        high: Math.max(last.high, price),
+        low: Math.min(last.low, price),
+        close: price,
+        volume: (last.volume || 0) + qty
+      };
+    } else if (!last || bucket > last.time) {
+      ch.bars.push({ time: bucket, open: price, high: price, low: price, close: price, volume: qty });
+    } else {
+      return;
+    }
+    ch.v++;
+  });
+}
+
+// Reparte el volumen de una vela de forma uniforme entre las filas de precio que
+// toca, en proporción exacta al solapamiento (método de TradingView con intrabar).
+function distributeVolumeUniform(bins, lo, hi, vol, minP, step, numRows) {
+  const clampRow = r => (r < 0 ? 0 : (r >= numRows ? numRows - 1 : r));
+  const r0 = clampRow(Math.floor((lo - minP) / step));
+  if (!(hi > lo)) {
+    bins[r0] += vol;
+    return;
+  }
+  const r1 = clampRow(Math.floor((hi - minP) / step));
+  if (r0 === r1) {
+    bins[r0] += vol;
+    return;
+  }
+  const perPrice = vol / (hi - lo);
+  for (let r = r0; r <= r1; r++) {
+    const bottom = minP + r * step;
+    const overlap = Math.min(hi, bottom + step) - Math.max(lo, bottom);
+    if (overlap > 0) bins[r] += overlap * perPrice;
+  }
+}
+
+function accumulateIntrabarVolume(bins, bars, minP, step, numRows, route, res) {
+  const useTicks = res && res.sec === 60 && intrabar.liveQuery === route.query;
+  for (let i = 0; i < bars.length; i++) {
+    const b = bars[i];
+    const vol = Number(b.volume) > 0 ? Number(b.volume) : 0;
+    if (!vol) continue;
+    if (useTicks && b.time >= intrabar.liveSince) {
+      const m = intrabar.ticks.get(b.time);
+      if (m && m.size) {
+        let total = 0;
+        m.forEach(q => { total += q; });
+        m.forEach((q, p) => {
+          let r = Math.floor((p - minP) / step);
+          r = r < 0 ? 0 : (r >= numRows ? numRows - 1 : r);
+          bins[r] += vol * (q / total);
+        });
+        continue;
+      }
+    }
+    distributeVolumeUniform(bins, b.low, b.high, vol, minP, step, numRows);
+  }
+}
+
+function computeValueArea(values, vaPercent) {
+  const numRows = values.length;
+  let pocIdx = 0, maxVal = 0, total = 0;
+  for (let i = 0; i < numRows; i++) {
+    total += values[i];
+    if (values[i] > maxVal) { maxVal = values[i]; pocIdx = i; }
+  }
+  const target = total * ((vaPercent || 70) / 100);
+  let current = values[pocIdx];
+  let lowVaIdx = pocIdx, highVaIdx = pocIdx;
+  while (current < target && (lowVaIdx > 0 || highVaIdx < numRows - 1)) {
+    const up = highVaIdx < numRows - 1 ? values[highVaIdx + 1] : -1;
+    const down = lowVaIdx > 0 ? values[lowVaIdx - 1] : -1;
+    if (up >= down && highVaIdx < numRows - 1) {
+      highVaIdx++;
+      current += values[highVaIdx];
+    } else if (lowVaIdx > 0) {
+      lowVaIdx--;
+      current += values[lowVaIdx];
+    } else break;
+  }
+  return { pocIdx, maxVal, total, lowVaIdx, highVaIdx };
+}
+
+// Memoria de perfiles ya calculados: clave = qué perfil; firma = con qué datos.
+const profileMemo = new Map();
+function memoProfile(key, sig, compute) {
+  const hit = profileMemo.get(key);
+  if (hit && hit.sig === sig) return hit.result;
+  const result = compute();
+  profileMemo.delete(key);
+  profileMemo.set(key, { sig, result });
+  if (profileMemo.size > 500) profileMemo.delete(profileMemo.keys().next().value);
+  return result;
+}
+
+function chartBarsSignature(bars) {
+  if (!bars.length) return "0";
+  const last = bars[bars.length - 1];
+  return `${bars.length}|${bars[0].time}|${last.time}|${last.high}|${last.low}|${last.close}|${last.volume}`;
+}
+
+function tickSignatureFor(res, endSec) {
+  return res && res.sec === 60 && endSec > intrabar.liveSince ? `t${intrabar.tickVersion}` : "";
+}
+
 function getVisibleSessions(maxSessions = 12, stockSessionMode = "ETH", sessionPeriod = "D") {
   if (!state.candles.length) return [];
   if (sessionPeriod === "D" && ["1D", "1W", "1M", "1Y"].includes(state.timeframe)) return [];
@@ -1935,76 +2835,53 @@ function computeSessionVolumeProfiles(ind) {
   if (!sessions.length) return [];
 
   const route = resolveSymbolRouting(state.symbol);
+  const mode = cfg.stockSessionMode || "ETH";
   const rangeStart = sessions[0].sessionStartSec;
   const rangeEnd = sessions[sessions.length - 1].sessionEndSec;
-  const spanDays = (rangeEnd - rangeStart) / 86400;
-  const subBin = spanDays > 45 ? "1h" : "15m";
-  const cacheKey = `${route.query}_sess_${subBin}_${Math.floor(rangeStart / 86400)}_${Math.floor(rangeEnd / 86400)}`;
-  let subBars = state.sessionSubBarsCache.get(cacheKey);
-
-  if (!subBars && ["1h", "4h", "1D"].includes(state.timeframe) && spanDays <= 180) {
-    ensureSessionSubBars(rangeStart, rangeEnd);
-  }
+  const res = pickIntrabarRes(rangeEnd - rangeStart, route.type);
+  const isIntradayChart = !["1D", "1W", "1M", "1Y"].includes(state.timeframe);
+  // En W/M con RTH hay que descartar las velas fuera del horario regular.
+  const needsRthFilter = route.type === "stock" && mode === "RTH" && period !== "D" && isIntradayChart;
+  const cfgKey = JSON.stringify(cfg);
 
   return sessions.map(sess => {
-    let bars = sess.bars;
-    if (subBars && subBars.length) {
-      const filtered = subBars.filter(b => {
-        const inf = getPeriodSessionInfo(b.time, route.type, cfg.stockSessionMode || "ETH", period);
-        return inf.key === sess.key && inf.inSession;
-      });
-      if (filtered.length > bars.length) bars = filtered;
-    }
+    const ib = getIntrabarRange(route, res, sess.sessionStartSec, sess.sessionEndSec);
+    const useIb = Boolean(ib && ib.complete);
+    const sig = useIb
+      ? `${ib.sig}|${tickSignatureFor(res, sess.sessionEndSec)}`
+      : `chart|${chartBarsSignature(sess.bars)}`;
 
-    let minP = Infinity, maxP = -Infinity;
-    bars.forEach(c => {
-      if (c.low < minP) minP = c.low;
-      if (c.high > maxP) maxP = c.high;
+    const core = memoProfile(`svp|${route.query}|${state.timeframe}|${sess.key}|${cfgKey}`, sig, () => {
+      let bars = sess.bars;
+      if (useIb) {
+        let fine = sliceBarsByTime(ib.parts, sess.sessionStartSec, sess.sessionEndSec);
+        if (needsRthFilter) fine = fine.filter(b => getPeriodSessionInfo(b.time, route.type, mode, period).inSession);
+        if (fine.length) bars = fine;
+      }
+
+      let minP = Infinity, maxP = -Infinity;
+      for (const c of bars) {
+        if (c.low < minP) minP = c.low;
+        if (c.high > maxP) maxP = c.high;
+      }
+      if (!(maxP > minP)) return null;
+
+      const numRows = cfg.rows || 60;
+      const step = (maxP - minP) / numRows;
+      const bins = new Array(numRows).fill(0);
+      accumulateIntrabarVolume(bins, bars, minP, step, numRows, route, useIb ? res : null);
+
+      const va = computeValueArea(bins, cfg.vaPercent);
+      return {
+        minP, maxP, step, bins, maxVol: va.maxVal,
+        pocPrice: minP + (va.pocIdx + 0.5) * step,
+        vahPrice: minP + (va.highVaIdx + 1) * step,
+        valPrice: minP + va.lowVaIdx * step,
+        lowVaIdx: va.lowVaIdx, highVaIdx: va.highVaIdx, cfg,
+        precision: useIb ? res.id : "gráfico"
+      };
     });
-    if (maxP <= minP) return null;
-
-    const numRows = cfg.rows || 60;
-    const step = (maxP - minP) / numRows;
-    const bins = new Array(numRows).fill(0);
-
-    bars.forEach(c => {
-      const vol = c.volume || 1;
-      const lowIdx = Math.max(0, Math.floor((c.low - minP) / step));
-      const highIdx = Math.min(numRows - 1, Math.floor((c.high - minP) / step));
-      const span = highIdx - lowIdx + 1;
-      const perBin = vol / span;
-      for (let i = lowIdx; i <= highIdx; i++) bins[i] += perBin;
-    });
-
-    let pocIdx = 0, maxVol = 0, totalVol = 0;
-    bins.forEach((v, idx) => {
-      totalVol += v;
-      if (v > maxVol) { maxVol = v; pocIdx = idx; }
-    });
-
-    const targetVaVol = totalVol * ((cfg.vaPercent || 70) / 100);
-    let currentVaVol = bins[pocIdx];
-    let lowVaIdx = pocIdx, highVaIdx = pocIdx;
-    while (currentVaVol < targetVaVol && (lowVaIdx > 0 || highVaIdx < numRows - 1)) {
-      const upVol = highVaIdx < numRows - 1 ? bins[highVaIdx + 1] : -1;
-      const downVol = lowVaIdx > 0 ? bins[lowVaIdx - 1] : -1;
-      if (upVol >= downVol && highVaIdx < numRows - 1) {
-        highVaIdx++;
-        currentVaVol += bins[highVaIdx];
-      } else if (lowVaIdx > 0) {
-        lowVaIdx--;
-        currentVaVol += bins[lowVaIdx];
-      } else break;
-    }
-
-    return {
-      ...sess,
-      minP, maxP, step, bins, maxVol,
-      pocPrice: minP + (pocIdx + 0.5) * step,
-      vahPrice: minP + (highVaIdx + 1) * step,
-      valPrice: minP + lowVaIdx * step,
-      lowVaIdx, highVaIdx, cfg
-    };
+    return core ? { ...sess, ...core } : null;
   }).filter(Boolean);
 }
 
@@ -2017,29 +2894,48 @@ function computeTpoMarketProfiles(ind) {
   if (!sessions.length) return [];
 
   const route = resolveSymbolRouting(state.symbol);
+  const mode = cfg.stockSessionMode || "ETH";
   const rangeStart = sessions[0].sessionStartSec;
   const rangeEnd = sessions[sessions.length - 1].sessionEndSec;
-  const spanDays = (rangeEnd - rangeStart) / 86400;
-  const subBin = spanDays > 45 ? "1h" : "15m";
-  const cacheKey = `${route.query}_sess_${subBin}_${Math.floor(rangeStart / 86400)}_${Math.floor(rangeEnd / 86400)}`;
-  let subBars = state.sessionSubBarsCache.get(cacheKey);
-
-  if (!subBars && ["30m", "1h", "4h", "1D"].includes(state.timeframe) && spanDays <= 180) {
-    ensureSessionSubBars(rangeStart, rangeEnd);
-  }
-
   const bracketSec = period === "M" ? 86400 : (period === "W" ? 14400 : 1800);
+  // La resolución fina nunca supera el tamaño del bracket (30 min en sesiones diarias).
+  const res = pickIntrabarRes(rangeEnd - rangeStart, route.type, Math.min(bracketSec, 3600));
+  const isIntradayChart = !["1D", "1W", "1M", "1Y"].includes(state.timeframe);
+  const needsRthFilter = route.type === "stock" && mode === "RTH" && period !== "D" && isIntradayChart;
+  const cfgKey = JSON.stringify(cfg);
 
   return sessions.map((sess, sIdx) => {
-    let rawBars = sess.bars;
-    if (subBars && subBars.length) {
-      const filtered = subBars.filter(b => {
-        const inf = getPeriodSessionInfo(b.time, route.type, cfg.stockSessionMode || "ETH", period);
-        return inf.key === sess.key && inf.inSession;
-      });
-      if (filtered.length >= rawBars.length) rawBars = filtered;
-    }
+    const ib = getIntrabarRange(route, res, sess.sessionStartSec, sess.sessionEndSec);
+    const useIb = Boolean(ib && ib.complete);
+    const sig = useIb ? ib.sig : `chart|${chartBarsSignature(sess.bars)}`;
 
+    const core = memoProfile(`tpo|${route.query}|${state.timeframe}|${sess.key}|${cfgKey}`, sig, () => {
+      let rawBars = sess.bars;
+      if (useIb) {
+        let fine = sliceBarsByTime(ib.parts, sess.sessionStartSec, sess.sessionEndSec);
+        if (needsRthFilter) fine = fine.filter(b => getPeriodSessionInfo(b.time, route.type, mode, period).inSession);
+        if (fine.length >= rawBars.length) rawBars = fine;
+      }
+      return buildTpoCore(sess, rawBars, cfg, bracketSec);
+    });
+    if (!core) return null;
+
+    // Las zonas "single print" se marcan mitigadas si alguna sesión posterior las tocó.
+    const singlePrintZones = core.singlePrintZones.map(z => {
+      let mitigated = false;
+      if (cfg.extendUnmitigated) {
+        for (let j = sIdx + 1; j < sessions.length && !mitigated; j++) {
+          mitigated = sessions[j].bars.some(fb => fb.low <= z.high && fb.high >= z.low);
+        }
+      }
+      return { ...z, mitigated };
+    });
+    return { ...sess, ...core, singlePrintZones };
+  }).filter(Boolean);
+}
+
+function buildTpoCore(sess, rawBars, cfg, bracketSec) {
+  {
     const periodMap = new Map();
     rawBars.forEach(b => {
       const slot = Math.floor((b.time - sess.sessionStartSec) / bracketSec);
@@ -2118,18 +3014,7 @@ function computeTpoMarketProfiles(ind) {
         while (endR + 1 <= upperLimit && counts[endR + 1] === 1) endR++;
         const zLow = minP + r * step;
         const zHigh = minP + (endR + 1) * step;
-
-        let mitigated = false;
-        if (cfg.extendUnmitigated) {
-          for (let j = sIdx + 1; j < sessions.length; j++) {
-            const futBars = sessions[j].bars;
-            if (futBars.some(fb => fb.low <= zHigh && fb.high >= zLow)) {
-              mitigated = true;
-              break;
-            }
-          }
-        }
-        singlePrintZones.push({ low: zLow, high: zHigh, mitigated });
+        singlePrintZones.push({ low: zLow, high: zHigh });
         r = endR + 1;
       } else {
         r++;
@@ -2137,7 +3022,6 @@ function computeTpoMarketProfiles(ind) {
     }
 
     return {
-      ...sess,
       minP, maxP, step, rowLetters, counts, maxCount,
       pocPrice: minP + (pocIdx + 0.5) * step,
       vahPrice: minP + (highVaIdx + 1) * step,
@@ -2149,7 +3033,7 @@ function computeTpoMarketProfiles(ind) {
       singlePrintZones,
       cfg
     };
-  }).filter(Boolean);
+  }
 }
 
 // ============================================================================
@@ -2403,6 +3287,11 @@ function updateMagnetIndicator(show, text = "🧲 Imán activo (Ctrl)") {
 function calculateDrawingAVWAP(d) {
   if (!state.candles.length) return null;
   const anchorTime = d.pt?.time || d.anchorTime;
+  const key = `avwap|${d.id || "_"}|${state.symbol}|${state.timeframe}|${anchorTime}|${d.source || "hlc3"}`;
+  return memoProfile(key, chartBarsSignature(state.candles), () => computeDrawingAVWAP(d, anchorTime));
+}
+
+function computeDrawingAVWAP(d, anchorTime) {
   const startIdx = state.candles.findIndex(c => c.time >= anchorTime);
   if (startIdx === -1) return null;
 
@@ -2523,18 +3412,14 @@ async function ensureFRVPSubBars(startSec, endSec) {
   }
 }
 
+// Vela más cercana a un instante (búsqueda binaria: las velas están ordenadas).
 function findCandleIndexAtTime(effTime) {
-  if (!state.candles.length) return -1;
-  let bestIdx = 0;
-  let bestDist = Math.abs(state.candles[0].time - effTime);
-  for (let i = 1; i < state.candles.length; i++) {
-    const dist = Math.abs(state.candles[i].time - effTime);
-    if (dist < bestDist) {
-      bestDist = dist;
-      bestIdx = i;
-    }
-  }
-  return bestIdx;
+  const n = state.candles.length;
+  if (!n) return -1;
+  const i = lowerBoundByTime(state.candles, effTime);
+  if (i <= 0) return 0;
+  if (i >= n) return n - 1;
+  return (effTime - state.candles[i - 1].time) <= (state.candles[i].time - effTime) ? i - 1 : i;
 }
 
 function calculateFRVP(d) {
@@ -2565,100 +3450,83 @@ function calculateFRVP(d) {
 
   if (!visibleSlice.length) return null;
 
-  let minP = Infinity, maxP = -Infinity;
-  visibleSlice.forEach(c => {
-    if (c.low < minP) minP = c.low;
-    if (c.high > maxP) maxP = c.high;
-  });
-  if (maxP <= minP) return null;
-
-  let sourceBars = visibleSlice;
-  let isHighRes = false;
-  if (!d.preview && ["15m", "30m", "1h", "4h", "1D"].includes(state.timeframe)) {
-    const route = resolveSymbolRouting(state.symbol);
-    const tfSec = getTimeframeSeconds(state.timeframe);
-    const spanSec = Math.max(tfSec, endEff - startEff);
-    const subTf = spanSec > 120 * 86400
-      ? { bin: "1h", alp: "1Hour" }
-      : getSubTimeframeForFRVP(state.timeframe, spanSec);
-    const cacheKey = `${route.query}_${subTf.bin}_${Math.floor(startEff / 3600)}_${Math.floor((endEff + tfSec) / 3600)}`;
-    const cached = state.frvpSubCache.get(cacheKey);
-    if (cached && cached.length > visibleSlice.length) {
-      const barEndLimit = endEff + tfSec;
-      const inRangeSub = cached.filter(sb => sb.time >= startEff && sb.time < barEndLimit);
-      if (inRangeSub.length > 0) {
-        sourceBars = inRangeSub;
-        isHighRes = true;
-      }
-    } else if (spanSec <= 365 * 86400) {
-      ensureFRVPSubBars(startEff, endEff + tfSec);
-    }
-  }
-
   const cfg = { ...DEFAULT_FRVP_CONFIG, ...(d.config || state.frvpDefault) };
-  const numRows = cfg.rows || 100;
-  const step = (maxP - minP) / numRows;
-  const bins = new Array(numRows).fill(0);
+  const route = resolveSymbolRouting(state.symbol);
+  const tfSec = getTimeframeSeconds(state.timeframe);
+  // Rango exacto cubierto por las velas marcadas: desde la apertura de la primera
+  // hasta el cierre de la última.
+  const rangeStart = visibleSlice[0].time;
+  const rangeEnd = visibleSlice[visibleSlice.length - 1].time + tfSec;
+  const res = pickIntrabarRes(rangeEnd - rangeStart, route.type);
 
-  sourceBars.forEach(c => {
-    const vol = Number(c.volume) > 0 ? Number(c.volume) : 1;
-    if (isHighRes) {
-      const tp = (c.high + c.low + c.close) / 3;
-      const centerIdx = Math.max(0, Math.min(numRows - 1, Math.floor((tp - minP) / step)));
-      const lowIdx = Math.max(0, Math.floor((c.low - minP) / step));
-      const highIdx = Math.min(numRows - 1, Math.floor((c.high - minP) / step));
-      bins[centerIdx] += vol * 0.65;
-      const span = highIdx - lowIdx + 1;
-      const remPerBin = (vol * 0.35) / span;
-      for (let i = lowIdx; i <= highIdx; i++) bins[i] += remPerBin;
-    } else {
-      const lowIdx = Math.max(0, Math.floor((c.low - minP) / step));
-      const highIdx = Math.min(numRows - 1, Math.floor((c.high - minP) / step));
-      const bodyLow = Math.min(c.open, c.close);
-      const bodyHigh = Math.max(c.open, c.close);
-      const bLowIdx = Math.max(lowIdx, Math.floor((bodyLow - minP) / step));
-      const bHighIdx = Math.min(highIdx, Math.floor((bodyHigh - minP) / step));
+  // Mientras se arrastra (vista previa) o si el gráfico ya es de 1 minuto, se usan
+  // las propias velas del gráfico; en el resto, velas finas de 1m (o la mínima posible).
+  let ib = null;
+  if (!d.preview && tfSec > res.sec) ib = getIntrabarRange(route, res, rangeStart, rangeEnd);
+  const useIb = Boolean(ib && ib.complete);
+  const sig = useIb
+    ? `${ib.sig}|${tickSignatureFor(res, rangeEnd)}`
+    : `chart|${chartBarsSignature(visibleSlice)}`;
+  const key = `frvp|${d.id || "_"}|${route.query}|${state.timeframe}|${rangeStart}|${rangeEnd}|${JSON.stringify(cfg)}`;
 
-      const totalSpan = highIdx - lowIdx + 1;
-      const bodySpan = Math.max(1, bHighIdx - bLowIdx + 1);
-      const wickVol = (vol * 0.35) / totalSpan;
-      const bodyVol = (vol * 0.65) / bodySpan;
-
-      for (let i = lowIdx; i <= highIdx; i++) bins[i] += wickVol;
-      for (let i = bLowIdx; i <= bHighIdx; i++) bins[i] += bodyVol;
+  const core = memoProfile(key, sig, () => {
+    let bars = visibleSlice;
+    if (useIb) {
+      const fine = sliceBarsByTime(ib.parts, rangeStart, rangeEnd);
+      if (fine.length) bars = fine;
     }
+    const fineData = bars !== visibleSlice;
+
+    let minP = Infinity, maxP = -Infinity;
+    for (const c of bars) {
+      if (c.low < minP) minP = c.low;
+      if (c.high > maxP) maxP = c.high;
+    }
+    if (!(maxP > minP)) return null;
+
+    const numRows = cfg.rows || 100;
+    const step = (maxP - minP) / numRows;
+    const bins = new Array(numRows).fill(0);
+
+    if (fineData) {
+      // Velas finas + ticks en vivo: reparto exacto por solapamiento de precio.
+      accumulateIntrabarVolume(bins, bars, minP, step, numRows, route, res);
+    } else {
+      // Sin datos finos (mientras cargan o en vista previa): aproximación con las
+      // velas del gráfico, cargando más volumen en el cuerpo que en las mechas.
+      bars.forEach(c => {
+        const vol = Number(c.volume) > 0 ? Number(c.volume) : 1;
+        const lowIdx = Math.max(0, Math.floor((c.low - minP) / step));
+        const highIdx = Math.min(numRows - 1, Math.floor((c.high - minP) / step));
+        const bodyLow = Math.min(c.open, c.close);
+        const bodyHigh = Math.max(c.open, c.close);
+        const bLowIdx = Math.max(lowIdx, Math.floor((bodyLow - minP) / step));
+        const bHighIdx = Math.min(highIdx, Math.floor((bodyHigh - minP) / step));
+        const totalSpan = highIdx - lowIdx + 1;
+        const bodySpan = Math.max(1, bHighIdx - bLowIdx + 1);
+        const wickVol = (vol * 0.35) / totalSpan;
+        const bodyVol = (vol * 0.65) / bodySpan;
+        for (let i = lowIdx; i <= highIdx; i++) bins[i] += wickVol;
+        for (let i = bLowIdx; i <= bHighIdx; i++) bins[i] += bodyVol;
+      });
+    }
+
+    const va = computeValueArea(bins, cfg.vaPercent);
+    if (va.maxVal <= 0) return null;
+    return {
+      minP, maxP, step, bins, maxVol: va.maxVal,
+      pocPrice: minP + (va.pocIdx + 0.5) * step,
+      vahPrice: minP + (va.highVaIdx + 1) * step,
+      valPrice: minP + va.lowVaIdx * step,
+      lowVaIdx: va.lowVaIdx, highVaIdx: va.highVaIdx, cfg,
+      precision: fineData ? res.id : "gráfico"
+    };
   });
-
-  let pocIdx = 0, maxVol = 0, totalVol = 0;
-  bins.forEach((v, idx) => {
-    totalVol += v;
-    if (v > maxVol) { maxVol = v; pocIdx = idx; }
-  });
-  if (maxVol <= 0) return null;
-
-  const targetVaVol = totalVol * ((cfg.vaPercent || 70) / 100);
-  let currentVaVol = bins[pocIdx];
-  let lowVaIdx = pocIdx, highVaIdx = pocIdx;
-
-  while (currentVaVol < targetVaVol && (lowVaIdx > 0 || highVaIdx < numRows - 1)) {
-    const upVol = highVaIdx < numRows - 1 ? bins[highVaIdx + 1] : -1;
-    const downVol = lowVaIdx > 0 ? bins[lowVaIdx - 1] : -1;
-    if (upVol >= downVol && highVaIdx < numRows - 1) {
-      highVaIdx++;
-      currentVaVol += bins[highVaIdx];
-    } else if (lowVaIdx > 0) {
-      lowVaIdx--;
-      currentVaVol += bins[lowVaIdx];
-    } else break;
-  }
+  if (!core) return null;
 
   return {
     pt1, pt2, isSingleCandle, singleCandleTime: isSingleCandle ? visibleSlice[0].time : null,
-    minP, maxP, step, bins, maxVol,
-    pocPrice: minP + (pocIdx + 0.5) * step,
-    vahPrice: minP + (highVaIdx + 1) * step,
-    valPrice: minP + lowVaIdx * step,
-    lowVaIdx, highVaIdx, cfg
+    ...core
   };
 }
 
@@ -4786,6 +5654,10 @@ function renderWatchlist() {
       renderWatchlist();
       loadChartData(true);
     });
+    // Al pasar el ratón por encima se adelanta la descarga: el clic se ve al instante.
+    row.addEventListener("mouseenter", () => {
+      if (sym !== state.symbol) prefetchSymbol(sym, state.timeframe, 60000).catch(() => {});
+    });
 
     row.querySelector(".wl-del").addEventListener("click", () => {
       prof.watchlists[state.activeCategory] = list.filter(s => s !== sym);
@@ -5051,6 +5923,7 @@ document.querySelectorAll("#wlCategoryPills .pill").forEach(pill => {
     state.activeCategory = pill.dataset.cat;
     renderWatchlist();
     refreshWatchlistChanges();
+    schedulePrefetch(); // prioriza la lista recién abierta
   });
 });
 
@@ -5072,18 +5945,36 @@ document.getElementById("btnRefreshWl").addEventListener("click", refreshWatchli
 
 const profileSelect = document.getElementById("profileSelect");
 profileSelect.value = state.activeProfile;
+refreshProfileSelectNames();
 profileSelect.addEventListener("change", () => {
   state.activeProfile = profileSelect.value;
   localStorage.setItem("tv_active_profile", state.activeProfile);
-  applyProfileTheme();
-  updateAlertsBadge();
   selectDrawing(null);
-  renderWatchlist();
-  syncIndicatorSeries();
+  refreshActiveProfileUi();
   loadChartData(true);
   refreshWatchlistChanges();
   setStatus(`Perfil: ${getCurrentProfile().name}`, "ok");
+  // Trae la última versión de este perfil (puede haberse editado en otro dispositivo).
+  pullProfilesFromCloud({ force: true }).catch(err => console.warn("Sync perfil:", err));
 });
+
+// Sincronización entre dispositivos: al volver a la terminal se leen los cambios
+// hechos en otros equipos; al salir se suben los cambios pendientes.
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") {
+    pullProfilesFromCloud().catch(err => console.warn("Sync al volver:", err));
+  } else if (state.dirtyProfiles.size) {
+    saveToGist({ keepalive: true });
+  }
+});
+window.addEventListener("focus", () => {
+  pullProfilesFromCloud().catch(err => console.warn("Sync al enfocar:", err));
+});
+setInterval(() => {
+  if (document.visibilityState === "visible") {
+    pullProfilesFromCloud().catch(err => console.warn("Sync periódico:", err));
+  }
+}, 60000);
 
 document.getElementById("btnThemeSettings").addEventListener("click", () => {
   const prof = getCurrentProfile();
@@ -5132,6 +6023,7 @@ document.getElementById("btnSaveTheme").addEventListener("click", () => {
     lineWidth: parseFloat(document.getElementById("thLineWidth").value) || 2
   };
   applyProfileTheme();
+  refreshProfileSelectNames();
   scheduleCloudSave();
   document.getElementById("themeModal").classList.add("hidden");
 });
@@ -5148,14 +6040,28 @@ document.getElementById("btnFrvpSettings").addEventListener("click", () => {
   const body = document.getElementById("frvpModalBody");
   body.innerHTML = buildFrvpFormHtml(state.frvpDefault, "defFrvp");
   wireDualColorInputs(body);
-  document.getElementById("frvpSettingsModal").classList.remove("hidden");
+  document.getElementById("frvpModal").classList.remove("hidden");
 });
 
 document.getElementById("btnSaveFrvp").addEventListener("click", () => {
-  state.frvpDefault = readFrvpFormValues("defFrvp");
-  localStorage.setItem("tv_frvp_cfg", JSON.stringify(state.frvpDefault));
-  document.getElementById("frvpSettingsModal").classList.add("hidden");
+  // El FRVP por defecto pertenece al perfil activo (se sincroniza con su archivo del Gist).
+  const prof = getCurrentProfile();
+  prof.frvpDefault = readFrvpFormValues("defFrvp");
+  state.frvpDefault = { ...DEFAULT_FRVP_CONFIG, ...prof.frvpDefault };
+  scheduleCloudSave();
+  document.getElementById("frvpModal").classList.add("hidden");
   requestRedraw();
+});
+
+document.getElementById("btnSeedGist").addEventListener("click", async () => {
+  if (!hasCloudCredentials()) {
+    setStatus("Falta Gist ID o token de GitHub", "warn");
+    return;
+  }
+  const ok = window.confirm("Se subirán los dos perfiles de este dispositivo al Gist, reemplazando su versión en la nube. ¿Continuar?");
+  if (!ok) return;
+  PROFILE_IDS.forEach(pid => { if (state.cloudData[pid]) state.cloudData[pid]._updatedAt = Date.now(); });
+  await saveToGist({ all: true });
 });
 
 document.getElementById("btnApiSettings").addEventListener("click", () => {
@@ -5199,9 +6105,12 @@ document.querySelectorAll("[data-close]").forEach(btn => {
   startRenderLoop();
   renderWatchlist();
   syncIndicatorSeries();
-  await loadFromGist();
-  await loadChartData(true);
+  // Ceder un turno: así los módulos del final del archivo (CVD, Footprint,
+  // Big Trades, CRT...) terminan de instalarse antes de la primera carga.
+  await Promise.resolve();
+  // Velas y perfiles de la nube se piden a la vez: el gráfico no espera al Gist.
   refreshWatchlistChanges();
+  await Promise.all([loadFromGist(), loadChartData(true)]);
   setInterval(refreshWatchlistChanges, 30000);
 })();
 
@@ -5307,6 +6216,8 @@ document.querySelectorAll("[data-close]").forEach(btn => {
   const origFetchCrypto = window.fetchCryptoBars;
   window.fetchCryptoBars = async function (symbol, tf) {
     const bars = await origFetchCrypto(symbol, tf);
+    // El descargador base ya trae el volumen comprador (kline[9]): no hace falta otra petición.
+    if (!bars.length || bars.every(b => Number.isFinite(b.takerBuyVol))) return bars;
     try {
       const interval = mapTimeframeBinance(tf);
       const res = await fetch(`https://api.binance.com/api/v3/klines?symbol=${symbol}&interval=${interval}&limit=1000`);
@@ -5321,6 +6232,18 @@ document.querySelectorAll("[data-close]").forEach(btn => {
     } catch {}
     return bars;
   };
+
+  // El CVD recorre todas las velas: con cada operación sería demasiado. Se agrupan
+  // los ticks y se recalcula como mucho 5 veces por segundo.
+  let cvdRecomputeTimer = null;
+  function scheduleCvdRecompute() {
+    if (cvdRecomputeTimer) return;
+    cvdRecomputeTimer = setTimeout(() => {
+      cvdRecomputeTimer = null;
+      recomputeCvdSeries();
+      requestRedraw();
+    }, 200);
+  }
 
   function connectOrderFlowStream(route) {
     if (state.flowWs) {
@@ -5341,8 +6264,8 @@ document.querySelectorAll("[data-close]").forEach(btn => {
         const isBuyAggressor = !d.m;
         const last = state.candles[state.candles.length - 1];
         recordLiveTick(last.time, price, qty, isBuyAggressor);
-        recomputeCvdSeries();
-        requestRedraw();
+        recordIntrabarTick("crypto", route.query, (d.T || Date.now()) / 1000, price, qty);
+        scheduleCvdRecompute();
       };
       state.flowWs = ws;
     } else if (route.type === "stock" && state.apis.alpacaKey) {
@@ -5377,8 +6300,8 @@ document.querySelectorAll("[data-close]").forEach(btn => {
             state.lastTradePrice = m.p;
 
             recordLiveTick(last.time, m.p, sz, isBuy);
-            recomputeCvdSeries();
-            requestRedraw();
+            recordIntrabarTick("stock", route.query, new Date(m.t).getTime() / 1000, m.p, sz);
+            scheduleCvdRecompute();
           }
         });
       };
@@ -6095,7 +7018,9 @@ document.querySelectorAll("[data-close]").forEach(btn => {
   }
 
   document.getElementById("btnSyncNow")?.addEventListener("click", async () => {
-    if (typeof saveToGist === "function") await saveToGist();
+    // Guardado manual: fuerza la subida del perfil activo además de los pendientes.
+    state.dirtyProfiles.add(state.activeProfile);
+    await saveToGist();
   });
 
   recomputeCvdSeries();
