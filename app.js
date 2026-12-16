@@ -6273,6 +6273,13 @@ document.querySelector(".watchlist-panel").addEventListener("click", e => {
 });
 mobileLayoutQuery.addEventListener("change", () => document.body.classList.remove("wl-open"));
 
+// Service worker (sw.js): necesario para que Chrome ofrezca "Instalar app".
+if ("serviceWorker" in navigator && location.protocol === "https:") {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("sw.js").catch(err => console.warn("Service worker:", err));
+  });
+}
+
 (function setupHudIndicatorToggle() {
   const hud = document.querySelector(".chart-hud");
   const list = document.getElementById("activeIndicatorsHud");
