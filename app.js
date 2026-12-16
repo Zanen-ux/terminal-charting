@@ -7316,7 +7316,7 @@ document.addEventListener("visibilitychange", () => {
 // (y subir el ?v= de app.js en index.html para que los navegadores lo noten).
 // ============================================================================
 var LAZY_MODULES = {
-  gex:       { file: "gex.js",       global: "Gex",       version: "2026-12-16-ratio", types: ["GEX", "EXPECTED_MOVE"] },
+  gex:       { file: "gex.js",       global: "Gex",       version: "2026-12-16-gexfix", types: ["GEX", "EXPECTED_MOVE"] },
   crt:       { file: "crt.js",       global: "CrtModule", version: "2026-12-16",  types: ["CRT"] },
   keyLevels: { file: "keylevels.js", global: "KeyLevels", version: "2026-12-16",  types: ["KEY_LEVELS"] },
   derivs:    { file: "derivs.js",    global: "Derivs",    version: "2026-12-16c",  types: ["DERIVS"] },

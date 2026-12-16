@@ -153,7 +153,11 @@
     return res;
   }
 
-  async function fetchAlpacaContracts(u, cfg, spot, headers) {
+  // Descarga cancelada porque el usuario cambió de ticker: se corta entre páginas.
+  const CANCELLED = "__gex_cancelled__";
+  const checkStale = isStale => { if (isStale && isStale()) throw new Error(CANCELLED); };
+
+  async function fetchAlpacaContracts(u, cfg, spot, headers, isStale) {
     const lo = (spot * (1 - cfg.strikeRange / 100)).toFixed(2);
     const hi = (spot * (1 + cfg.strikeRange / 100)).toFixed(2);
     const today = isoDay(Date.now() - 5 * 3600000);
@@ -173,6 +177,7 @@
           strike_price_gte: lo, strike_price_lte: hi, limit: "10000"
         });
         if (token) q.set("page_token", token);
+        checkStale(isStale);
         const res = await alpacaGet(`${base}/v2/options/contracts?${q}`, headers);
         if (res.status === 401 || res.status === 403) { ok = false; lastErr = new Error("Alpaca rechazó las claves para opciones"); break; }
         if (!res.ok) throw new Error(`Alpaca (contratos) respondió ${res.status}`);
@@ -190,12 +195,19 @@
     throw lastErr || new Error("No se pudieron leer los contratos de Alpaca");
   }
 
-  async function fetchAlpaca(src, cfg, spot) {
+  async function fetchAlpaca(src, cfg, spot, isStale) {
     const headers = alpacaHeaders();
     const u = src.underlying;
-    const contracts = await fetchAlpacaContracts(u, cfg, spot, headers);
+    // Contratos (Open Interest) y cotizaciones (IV) se piden en paralelo.
+    const [contracts, snaps] = await Promise.all([
+      fetchAlpacaContracts(u, cfg, spot, headers, isStale),
+      fetchAlpacaSnapshots(u, cfg, spot, headers, isStale)
+    ]);
     if (!contracts.length) return { options: [], oiDate: null, r: 0.04, delayed: true };
+    return buildAlpacaOptions(contracts, snaps, cfg, spot);
+  }
 
+  async function fetchAlpacaSnapshots(u, cfg, spot, headers, isStale) {
     const lo = (spot * (1 - cfg.strikeRange / 100)).toFixed(2);
     const hi = (spot * (1 + cfg.strikeRange / 100)).toFixed(2);
     const snaps = {};
@@ -206,6 +218,7 @@
         strike_price_gte: lo, strike_price_lte: hi
       });
       if (token) q.set("page_token", token);
+      checkStale(isStale);
       const res = await alpacaGet(`https://data.alpaca.markets/v1beta1/options/snapshots/${encodeURIComponent(u)}?${q}`, headers);
       if (!res.ok) throw new Error(`Alpaca (opciones) respondió ${res.status}`);
       const json = await res.json();
@@ -213,7 +226,10 @@
       token = json.next_page_token;
       if (!token) break;
     }
+    return snaps;
+  }
 
+  function buildAlpacaOptions(contracts, snaps, cfg, spot) {
     const r = 0.04;
     let oiDate = null;
     const out = [];
@@ -329,13 +345,17 @@
       if (run.data) recalc(true);
       syncAll();
     }
-    if ((fresh && !force) || run.loading) { requestRedraw(); return; }
+    // Solo espera si ya se está descargando ESTE ticker; la descarga de otro
+    // ticker queda cancelada y esta arranca enseguida.
+    if ((fresh && !force) || run.loadingKey === key) { requestRedraw(); return; }
     if (src.kind === "none") { run.error = src.reason; run.data = null; run.calc = null; syncAll(); return; }
 
+    run.loadingKey = key;
     run.loading = true;
     syncAll();
+    const isStale = () => run.key !== key;
     try {
-      const got = src.kind === "deribit" ? await fetchDeribit(src, cfg, spot) : await fetchAlpaca(src, cfg, spot);
+      const got = src.kind === "deribit" ? await fetchDeribit(src, cfg, spot) : await fetchAlpaca(src, cfg, spot, isStale);
       const data = { ...got, source: src.label, fetchedAt: Date.now(), spot0: spot, flip: null };
       data.flip = data.options.length ? findFlip(data.options, spot, data.r, cfg.strikeRange) : null;
       // Qué lado del flip tiene gamma positiva (normalmente arriba, pero se verifica).
@@ -347,11 +367,16 @@
         recalc(true);
       }
     } catch (err) {
-      console.warn("GEX:", err);
-      if (run.key === key) run.error = err.message || String(err);
+      if (err.message !== CANCELLED) {
+        console.warn("GEX:", err);
+        if (run.key === key) run.error = err.message || String(err);
+      }
     } finally {
-      run.loading = false;
-      syncAll();
+      if (run.loadingKey === key) {
+        run.loadingKey = null;
+        run.loading = false;
+        syncAll();
+      }
     }
   }
 
@@ -726,15 +751,17 @@
       syncIndicatorSeries();
     }
     const fresh = cached && Date.now() - cached.fetchedAt < EM_REFRESH_MIN * 60000;
-    if ((fresh && !force) || em.loading) { requestRedraw(); return; }
+    if ((fresh && !force) || em.loadingKey === key) { requestRedraw(); return; }
     const src = resolveSource();
     if (src.kind === "none") { em.error = src.reason; em.data = null; syncIndicatorSeries(); return; }
 
+    em.loadingKey = key;
     em.loading = true;
     syncIndicatorSeries();
+    const isStale = () => em.key !== key;
     try {
       const cfg = { expiries: "45", strikeRange: 4 };
-      const got = src.kind === "deribit" ? await fetchDeribit(src, cfg, spot) : await fetchAlpaca(src, cfg, spot);
+      const got = src.kind === "deribit" ? await fetchDeribit(src, cfg, spot) : await fetchAlpaca(src, cfg, spot, isStale);
       const picks = pickExpiries(got.options);
       const byExp = {};
       Object.entries(picks).forEach(([name, exp]) => {
@@ -749,12 +776,17 @@
         em.error = Object.keys(byExp).length ? "" : `Sin opciones cerca del precio para ${src.underlying}`;
       }
     } catch (err) {
-      console.warn("Movimiento esperado:", err);
-      if (em.key === key) em.error = err.message || String(err);
+      if (err.message !== CANCELLED) {
+        console.warn("Movimiento esperado:", err);
+        if (em.key === key) em.error = err.message || String(err);
+      }
     } finally {
-      em.loading = false;
-      syncIndicatorSeries();
-      requestRedraw();
+      if (em.loadingKey === key) {
+        em.loadingKey = null;
+        em.loading = false;
+        syncIndicatorSeries();
+        requestRedraw();
+      }
     }
   }
 
