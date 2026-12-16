@@ -1146,3 +1146,197 @@ body {
   background: var(--bg-panel);
   color: #fff;
 }
+/* ============================================================================
+   PANEL DERECHO PLEGABLE + LISTA DE INDICADORES PLEGABLE (escritorio y celular)
+   ============================================================================ */
+.wl-toggle-btn { display: inline-flex; align-items: center; justify-content: center; color: var(--text-muted); }
+.wl-toggle-btn:hover { color: #fff; }
+body:not(.wl-hidden) .wl-toggle-btn { color: #4299e1; }
+body.wl-hidden .watchlist-panel { display: none; }
+.wl-backdrop { display: none; }
+
+.hud-toggle-btn {
+  pointer-events: auto;
+  background: rgba(22, 28, 40, 0.85);
+  border: 1px solid #2d3748;
+  color: var(--text-muted);
+  border-radius: 4px;
+  font-size: 10px;
+  padding: 1px 6px;
+  cursor: pointer;
+  transition: transform 0.15s;
+}
+.hud-toggle-btn:hover { color: #fff; border-color: #4299e1; }
+.chart-hud.hud-ind-collapsed .hud-indicators { display: none; }
+.chart-hud.hud-ind-collapsed .hud-toggle-btn { color: #4299e1; }
+
+/* ============================================================================
+   CELULAR / TABLET (pantalla angosta, o táctil apaisada con poca altura)
+   ============================================================================ */
+@media (max-width: 768px), (pointer: coarse) and (max-height: 500px) {
+  html, body { height: 100%; }
+  body {
+    height: 100dvh;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  /* Barra superior: una sola fila que se desliza con el dedo */
+  .topbar {
+    height: 44px;
+    flex-shrink: 0;
+    justify-content: flex-start;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    padding: 0 6px;
+  }
+  .topbar::-webkit-scrollbar { display: none; }
+  .topbar-left, .topbar-right, .topbar-center { flex-shrink: 0; }
+  .topbar-center { order: 3; }
+  .topbar-right { order: 2; }
+  .profile-label { display: none; }
+  .status-badge { max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; }
+  .timeframes { display: flex; flex-shrink: 0; }
+  .timeframes button, .topbar-btn { padding: 7px 8px; font-size: 12.5px; }
+  .symbol-trigger-btn { flex-shrink: 0; }
+  .topbar { padding-right: 52px; }
+  /* Botón de la lista de símbolos siempre visible arriba a la derecha */
+  .wl-toggle-btn {
+    position: fixed;
+    top: env(safe-area-inset-top);
+    right: env(safe-area-inset-right);
+    width: 46px;
+    height: 44px;
+    z-index: 260;
+    background: var(--bg-panel);
+    border-left: 1px solid var(--border) !important;
+    border-bottom: 1px solid var(--border) !important;
+    border-radius: 0;
+    box-shadow: -8px 0 12px rgba(11, 14, 20, 0.9);
+  }
+  .wl-toggle-btn svg { width: 20px; height: 20px; }
+
+  /* Menús desplegables: ocupan el ancho de la pantalla, debajo de la barra */
+  .dropdown-menu {
+    position: fixed;
+    top: calc(48px + env(safe-area-inset-top));
+    left: 8px;
+    right: 8px;
+    width: auto !important;
+    max-height: 70dvh;
+    overflow-y: auto;
+    z-index: 300;
+  }
+  .menu-action { padding: 10px 8px !important; font-size: 13px !important; }
+
+  /* Gráfico arriba y herramientas de dibujo abajo, como una app */
+  .workspace { flex-direction: column; height: auto; min-height: 0; }
+  .chart-area { order: 1; flex: 1; min-height: 0; }
+  .toolbar-left {
+    order: 2;
+    width: 100%;
+    height: calc(46px + env(safe-area-inset-bottom));
+    padding: 4px 6px env(safe-area-inset-bottom);
+    flex-direction: row;
+    justify-content: flex-start;
+    overflow-x: auto;
+    overflow-y: hidden;
+    border-right: none;
+    border-top: 1px solid var(--border);
+    flex-shrink: 0;
+    scrollbar-width: none;
+  }
+  .toolbar-left::-webkit-scrollbar { display: none; }
+  .tool-btn { width: 38px; height: 36px; flex-shrink: 0; }
+  .tool-sep { width: 1px !important; height: 22px !important; margin: 0 4px !important; flex-shrink: 0; }
+
+  /* Lista de símbolos: panel deslizable desde la derecha */
+  .watchlist-panel {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: min(86vw, 330px);
+    z-index: 270;
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+    transform: translateX(105%);
+    transition: transform 0.22s ease;
+    box-shadow: -12px 0 30px rgba(0, 0, 0, 0.6);
+  }
+  body.wl-hidden .watchlist-panel { display: flex; }
+  body.wl-open .watchlist-panel { transform: translateX(0); }
+  .wl-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.5);
+    z-index: 240;
+  }
+  body.wl-open .wl-backdrop { display: block; }
+  body:not(.wl-open) .wl-toggle-btn { color: var(--text-muted); }
+  body.wl-open .wl-toggle-btn { color: #4299e1; }
+  .wl-actions button { padding: 4px 8px; font-size: 17px; }
+  .wl-row { min-height: 40px; }
+
+  /* Leyenda del gráfico más compacta */
+  .chart-hud { top: 6px; left: 8px; right: 66px; gap: 4px; }
+  .hud-main-row { flex-wrap: wrap; gap: 5px; font-size: 12px; }
+  .hud-symbol { font-size: 14px; }
+  .hud-ohlc { font-size: 10.5px; width: 100%; order: 9; }
+  .hud-feed, .hud-log-tag { font-size: 9px; }
+  .ind-badge { font-size: 10.5px; padding: 2px 6px; }
+  .ind-badge button { padding: 2px 5px; }
+  .hud-toggle-btn { font-size: 11px; padding: 3px 8px; }
+
+  /* Sub-paneles (CVD, Derivados, Cluster) más bajos para que el precio siga visible */
+  .cvd-pane-wrapper { max-height: 22dvh !important; min-height: 78px !important; }
+  .cvd-resizer { display: none; }
+  .cvd-hud { font-size: 10px; flex-wrap: wrap; }
+  .cvd-values { font-size: 9.5px; }
+
+  /* Botones flotantes */
+  .center-chart-btn { bottom: 26px; font-size: 11px; padding: 5px 12px; }
+  .floating-obj-bar { top: auto; bottom: 64px; right: 8px; left: 8px; flex-wrap: wrap; justify-content: center; }
+  .floating-obj-bar button { padding: 7px 10px; font-size: 12px; }
+  .alert-toast-container { right: 8px; left: 8px; bottom: 70px; max-width: none; }
+  .draw-hint { bottom: 64px; max-width: 90vw; white-space: normal; text-align: center; }
+
+  /* Ventanas: hoja que sube desde abajo, a lo ancho de la pantalla */
+  .modal { align-items: flex-end; }
+  .modal-card, .modal-card.wide-modal, .research-modal-card {
+    width: 100vw !important;
+    max-width: 100vw !important;
+    max-height: 92dvh !important;
+    border-radius: 14px 14px 0 0;
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .tv-search-card { width: 100vw; max-width: 100vw; height: 92dvh; border-radius: 14px 14px 0 0; }
+  .modal-body input[type="text"], .modal-body input[type="password"],
+  .modal-body input[type="number"], .modal-body select, .modal-body textarea,
+  .tv-search-top input { font-size: 16px; } /* evita el zoom automático de iOS */
+  .modal-footer button, .btn-primary { padding: 10px 16px; }
+  .checkbox-row input[type="checkbox"] { width: 18px; height: 18px; }
+
+  .new-version-banner { bottom: calc(56px + env(safe-area-inset-bottom)); white-space: normal; width: max-content; max-width: 92vw; }
+}
+
+/* Celular apaisado: herramientas de nuevo a la izquierda (la altura es lo escaso) */
+@media (pointer: coarse) and (max-height: 500px) and (orientation: landscape) {
+  .workspace { flex-direction: row; }
+  .toolbar-left {
+    order: 0;
+    width: 46px;
+    height: auto;
+    flex-direction: column;
+    overflow-x: hidden;
+    overflow-y: auto;
+    padding: 4px 0;
+    border-top: none;
+    border-right: 1px solid var(--border);
+  }
+  .tool-btn { width: 36px; height: 32px; }
+  .tool-sep { width: 22px !important; height: 1px !important; margin: 3px 0 !important; }
+  .cvd-pane-wrapper { max-height: 26dvh !important; }
+}
