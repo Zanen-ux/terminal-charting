@@ -1332,18 +1332,103 @@ async function waitForAlpacaSlot() {
   if (waitMs > 0) await new Promise(r => setTimeout(r, Math.min(waitMs, 30000)));
 }
 
+// Fila única para TODOS los pedidos HTTP a Alpaca (gráfico, SVP/TPO, precarga,
+// watchlist, GEX...). Reparte el cupo del plan gratuito (~200/min) con prioridades:
+//   0 = símbolo abierto en el gráfico · 1 = opciones (GEX) y búsqueda · 2 = segundo plano.
+// La prioridad se evalúa al despachar: si cambias de símbolo, lo pendiente del
+// anterior pasa atrás de la fila.
+const ALPACA_MAX_CONCURRENT = 4;
+// 150 y no 200: deja margen si la misma clave está abierta en otra pestaña o dispositivo.
+const ALPACA_MAX_PER_MIN = 150;
+const ALPACA_MAX_RETRIES = 4;
+const ALPACA_BG_MAX_PER_MIN = 110;   // tope para prioridad 2 (precarga); el resto queda libre
+const alpacaQueue = { items: [], active: 0, stamps: [], timer: null, seq: 0 };
+
+function alpacaPriorityFor(url) {
+  try {
+    const q = resolveSymbolRouting(state.symbol || "").query;
+    if (q && url.includes(`/stocks/${encodeURIComponent(q)}/`)) return 0;
+  } catch (_) {}
+  if (url.includes("/options/") || url.includes("/v2/assets/")) return 1;
+  return 2;
+}
+
+function alpacaFetch(url, opts = {}, priority = null) {
+  return new Promise((resolve, reject) => {
+    alpacaQueue.items.push({ url, opts, priority, seq: alpacaQueue.seq++, resolve, reject });
+    pumpAlpacaQueue();
+  });
+}
+
+function scheduleAlpacaPump(ms) {
+  if (alpacaQueue.timer) return;
+  alpacaQueue.timer = setTimeout(() => {
+    alpacaQueue.timer = null;
+    pumpAlpacaQueue();
+  }, Math.max(50, ms));
+}
+
+function pumpAlpacaQueue() {
+  while (alpacaQueue.items.length && alpacaQueue.active < ALPACA_MAX_CONCURRENT) {
+    const now = Date.now();
+    if (alpacaRate.backoffUntil > now) return scheduleAlpacaPump(alpacaRate.backoffUntil - now);
+    while (alpacaQueue.stamps.length && now - alpacaQueue.stamps[0] >= 60000) alpacaQueue.stamps.shift();
+    if (alpacaQueue.stamps.length >= ALPACA_MAX_PER_MIN) {
+      return scheduleAlpacaPump(60000 - (now - alpacaQueue.stamps[0]) + 50);
+    }
+    let best = 0, bestPri = Infinity;
+    alpacaQueue.items.forEach((it, i) => {
+      const p = it.priority !== null ? it.priority : alpacaPriorityFor(it.url);
+      if (p < bestPri || (p === bestPri && it.seq < alpacaQueue.items[best].seq)) { best = i; bestPri = p; }
+    });
+    // El segundo plano no puede gastar todo el cupo del minuto: queda reservado
+    // para el gráfico, la watchlist y los perfiles, que así nunca esperan a la precarga.
+    if (bestPri >= 2 && alpacaQueue.stamps.length >= ALPACA_BG_MAX_PER_MIN) {
+      const oldestBgWindow = alpacaQueue.stamps[alpacaQueue.stamps.length - ALPACA_BG_MAX_PER_MIN];
+      return scheduleAlpacaPump(60000 - (now - oldestBgWindow) + 50);
+    }
+    const it = alpacaQueue.items.splice(best, 1)[0];
+    alpacaQueue.stamps.push(now);
+    alpacaQueue.active++;
+    fetch(it.url, it.opts)
+      .then(res => {
+        // 429 (límite) o error 5xx: el pedido vuelve a la fila y se reintenta
+        // después de la pausa, en vez de perder ese tramo de datos.
+        const retriable = res.status === 429 || res.status >= 500;
+        if (res.status === 429) noteAlpacaRateLimit(res);
+        if (retriable && (it.tries || 0) < ALPACA_MAX_RETRIES) {
+          it.tries = (it.tries || 0) + 1;
+          if (res.status >= 500) alpacaRate.backoffUntil = Math.max(alpacaRate.backoffUntil, Date.now() + 1500 * it.tries);
+          alpacaQueue.items.push(it);
+          return;
+        }
+        it.resolve(res);
+      }, err => {
+        // Corte de red: un reintento antes de dar el pedido por fallido.
+        if ((it.tries || 0) < 1) {
+          it.tries = (it.tries || 0) + 1;
+          setTimeout(() => { alpacaQueue.items.push(it); pumpAlpacaQueue(); }, 1500);
+          return;
+        }
+        it.reject(err);
+      })
+      .finally(() => {
+        alpacaQueue.active--;
+        pumpAlpacaQueue();
+      });
+  }
+}
+
 // partial=true indica que una página intermedia falló: los datos están incompletos.
-async function fetchAlpacaFeedPaginated(symbol, alpacaTf, startIso, endIso, feed, headers, maxPages = 6) {
+async function fetchAlpacaFeedPaginated(symbol, alpacaTf, startIso, endIso, feed, headers, maxPages = 6, priority = null) {
   const collected = [];
   let pageToken = null;
   for (let page = 0; page < maxPages; page++) {
     let url = `https://data.alpaca.markets/v2/stocks/${encodeURIComponent(symbol)}/bars?timeframe=${alpacaTf}&start=${startIso}&end=${endIso}&limit=10000&sort=desc&feed=${feed}&adjustment=split`;
     if (pageToken) url += `&page_token=${encodeURIComponent(pageToken)}`;
 
-    await waitForAlpacaSlot();
-    const res = await fetch(url, { headers });
+    const res = await alpacaFetch(url, { headers }, priority);
     if (!res.ok) {
-      if (res.status === 429) noteAlpacaRateLimit(res);
       if (page === 0) return { ok: false, status: res.status, bars: [] };
       return { ok: true, partial: true, status: res.status, bars: collected };
     }
@@ -1396,7 +1481,7 @@ async function fetchAlpacaHybridBars(symbol, tf) {
   const rawKey = `raw|stock|${symbol}|${tf}`;
 
   // El último precio (snapshot) se pide a la vez que las velas, no al final.
-  const snapPromise = fetch(`https://data.alpaca.markets/v2/stocks/${encodeURIComponent(symbol)}/snapshot?feed=iex`, { headers })
+  const snapPromise = alpacaFetch(`https://data.alpaca.markets/v2/stocks/${encodeURIComponent(symbol)}/snapshot?feed=iex`, { headers })
     .then(r => (r.ok ? r.json() : null))
     .catch(() => null);
 
@@ -1627,7 +1712,64 @@ function getViewCacheKey(route, tf) {
 function fetchFinalBars(route, tf) {
   return route.type === "crypto"
     ? fetchCryptoBars(route.query, tf)
-    : fetchAlpacaHybridBars(route.query, tf);
+    : fetchAlpacaHybridBars(route.query, tf).then(bars => cleanBadTicks(bars, route.query, tf));
+}
+
+// ----------------------------------------------------------------------------
+// Filtro de ticks erróneos (Alpaca a veces trae una operación fuera de mercado que
+// deja una mecha imposible, p. ej. un máximo de 1.255 cuando el real fue 1.089).
+// Solo recorta MECHAS aisladas: la parte de la mecha que supera a la vez
+//   · 3 veces el rango típico de las velas vecinas, y
+//   · el extremo de las 3 velas anteriores y las 3 siguientes por 3 rangos típicos.
+// El cuerpo (apertura/cierre) nunca se toca, así que gaps y velas de balance reales
+// quedan intactos. Devuelve una copia; los datos originales siguen en caché.
+// ----------------------------------------------------------------------------
+const BAD_TICK_K = 3;
+
+function cleanBadTicks(bars, symbol = "", tf = "") {
+  if (!Array.isArray(bars) || bars.length < 8) return bars;
+  const n = bars.length;
+  const ranges = bars.map(b => Math.max(0, b.high - b.low));
+  const median = arr => {
+    const s = arr.filter(v => v > 0).sort((a, b) => a - b);
+    return s.length ? s[Math.floor(s.length / 2)] : 0;
+  };
+  let out = null, fixed = 0;
+  for (let i = 0; i < n; i++) {
+    const b = bars[i];
+    const bodyTop = Math.max(b.open, b.close), bodyBot = Math.min(b.open, b.close);
+    const lo = Math.max(0, i - 10), hi = Math.min(n - 1, i + 10);
+    const nbRanges = [];
+    for (let j = lo; j <= hi; j++) if (j !== i) nbRanges.push(ranges[j]);
+    const typ = median(nbRanges);
+    if (!(typ > 0)) continue;
+    // Atajo: si la vela no es anormalmente larga, no hay nada que revisar.
+    if (ranges[i] < BAD_TICK_K * typ) continue;
+
+    let nbHigh = -Infinity, nbLow = Infinity, wicksUp = [], wicksDn = [];
+    for (let j = Math.max(0, i - 3); j <= Math.min(n - 1, i + 3); j++) {
+      if (j === i) continue;
+      const c = bars[j];
+      nbHigh = Math.max(nbHigh, c.high);
+      nbLow = Math.min(nbLow, c.low);
+      wicksUp.push(c.high - Math.max(c.open, c.close));
+      wicksDn.push(Math.min(c.open, c.close) - c.low);
+    }
+    let newHigh = b.high, newLow = b.low;
+    if (b.high - bodyTop > BAD_TICK_K * typ && b.high - nbHigh > BAD_TICK_K * typ) {
+      newHigh = bodyTop + Math.min(median(wicksUp) || 0, typ);
+    }
+    if (bodyBot - b.low > BAD_TICK_K * typ && nbLow - b.low > BAD_TICK_K * typ) {
+      newLow = bodyBot - Math.min(median(wicksDn) || 0, typ);
+    }
+    if (newHigh !== b.high || newLow !== b.low) {
+      if (!out) out = bars.slice();
+      out[i] = { ...b, high: newHigh, low: newLow };
+      fixed++;
+    }
+  }
+  if (fixed) console.info(`Filtro de ticks: ${fixed} mecha(s) corregida(s) en ${symbol} ${tf}`);
+  return out || bars;
 }
 
 // Pinta las velas en el gráfico. Con preserveView mantiene la posición del zoom
@@ -1763,7 +1905,7 @@ async function runPrefetchQueue() {
     for (const item of buildPrefetchQueue()) {
       if (gen !== prefetchState.gen || document.visibilityState !== "visible") break;
       // Prioridad: el gráfico abierto y sus perfiles (SVP/TPO/FRVP) van antes que la precarga.
-      while (state.activeLoads > 0 || intrabar.active > 0 || intrabar.queue.length > 0 || alpacaRate.backoffUntil > Date.now()) {
+      while (state.activeLoads > 0 || intrabar.active > 0 || intrabar.queue.length > 0 || alpacaRate.backoffUntil > Date.now() || alpacaQueue.items.length > 0) {
         await sleepMs(500);
         if (gen !== prefetchState.gen) break;
       }
@@ -2429,7 +2571,7 @@ async function ensureSessionSubBars(startSec, endSec) {
       const sIso = new Date(startSec * 1000).toISOString();
       const eIso = new Date(Math.min(Date.now(), endSec * 1000)).toISOString();
       const url = `https://data.alpaca.markets/v2/stocks/${encodeURIComponent(route.query)}/bars?timeframe=${subTf.alp}&start=${sIso}&end=${eIso}&limit=10000&sort=asc&feed=iex&adjustment=split`;
-      const res = await fetch(url, { headers });
+      const res = await alpacaFetch(url, { headers });
       if (res.ok) {
         const json = await res.json();
         subBars = (json.bars || []).map(b => ({
@@ -2537,12 +2679,12 @@ async function fetchIntrabarStock(symbol, res, startSec, endSec) {
   const empty = Promise.resolve({ ok: true, bars: [] });
   const sipEnd = Math.min(endMs, cutoffMs);
   const sipP = sipEnd > startMs
-    ? fetchAlpacaFeedPaginated(symbol, res.alp, new Date(startMs).toISOString(), new Date(sipEnd).toISOString(), "sip", headers, 4)
+    ? fetchAlpacaFeedPaginated(symbol, res.alp, new Date(startMs).toISOString(), new Date(sipEnd).toISOString(), "sip", headers, 4, 1)
     : empty;
   // IEX solo cubre el tramo reciente que SIP todavía no tiene.
   const iexStart = Math.max(startMs, cutoffMs - 30 * 60 * 1000);
   const iexP = endMs > iexStart
-    ? fetchAlpacaFeedPaginated(symbol, res.alp, new Date(iexStart).toISOString(), new Date(endMs).toISOString(), "iex", headers, 2)
+    ? fetchAlpacaFeedPaginated(symbol, res.alp, new Date(iexStart).toISOString(), new Date(endMs).toISOString(), "iex", headers, 2, 1)
     : empty;
   const [sip, iex] = await Promise.all([sipP, iexP]);
   // Si cualquiera de los dos feeds pedidos falló (o quedó a medias), el tramo NO es
@@ -3390,7 +3532,7 @@ async function ensureFRVPSubBars(startSec, endSec) {
         page++;
         let url = `https://data.alpaca.markets/v2/stocks/${encodeURIComponent(route.query)}/bars?timeframe=${subTf.alp}&start=${sIso}&end=${eIso}&limit=10000&sort=asc&feed=iex&adjustment=split`;
         if (pageToken) url += `&page_token=${encodeURIComponent(pageToken)}`;
-        const res = await fetch(url, { headers });
+        const res = await alpacaFetch(url, { headers }, 1);
         if (!res.ok) break;
         const json = await res.json();
         (json.bars || []).forEach(b => {
@@ -5388,7 +5530,7 @@ async function fetchSymbolMetadata(sym) {
     if (!resolved && state.apis.alpacaKey && !s.endsWith("USDT")) {
       try {
         const headers = { "APCA-API-KEY-ID": state.apis.alpacaKey, "APCA-API-SECRET-KEY": state.apis.alpacaSecret };
-        const res = await fetch(`https://paper-api.alpaca.markets/v2/assets/${encodeURIComponent(s)}`, { headers });
+        const res = await alpacaFetch(`https://paper-api.alpaca.markets/v2/assets/${encodeURIComponent(s)}`, { headers }, 1);
         if (res.ok) {
           const asset = await res.json();
           if (asset && asset.name) {
@@ -5634,10 +5776,13 @@ function renderWatchlist() {
       const regSign = m.regPct >= 0 ? "+" : "";
       const regCls = m.regPct >= 0 ? "pos" : "neg";
       let extHtml = "";
-      if (m.extPct !== null && m.extPct !== undefined && Math.abs(m.extPct) >= 0.01) {
-        const extSign = m.extPct >= 0 ? "+" : "";
-        const extCls = m.extPct >= 0 ? "pos" : "neg";
-        extHtml = `<span class="wl-ext ${extCls}" title="Pre-Market / After-Hours">${m.extLabel} ${extSign}${m.extPct.toFixed(2)}%</span>`;
+      if (m.extPct !== null && m.extPct !== undefined && m.extLabel) {
+        const flat = Math.abs(m.extPct) < 0.005;
+        const extSign = m.extPct > 0 && !flat ? "+" : "";
+        const extCls = flat ? "flat" : (m.extPct > 0 ? "pos" : "neg");
+        const extVal = flat ? "0.00" : m.extPct.toFixed(2);
+        const extTitle = m.extLabel === "PRE" ? "Pre-Market vs. cierre anterior" : "After-Hours vs. cierre de la sesión";
+        extHtml = `<span class="wl-ext ${extCls}" title="${extTitle}">${m.extLabel} ${extSign}${extVal}%</span>`;
       }
       rightHtml = `
         <div class="wl-chg-stack">
@@ -5686,59 +5831,117 @@ document.getElementById("btnSortWlChng").addEventListener("click", () => {
   renderWatchlist();
 });
 
-async function refreshWatchlistChanges() {
+// Se piden de una vez las variaciones de TODAS las listas del perfil (2 pedidos a Alpaca
+// + 1 a Binance): al cambiar de lista los datos ya están y se ven al instante.
+// Si ya hay una actualización en curso, se reutiliza en vez de lanzar otra.
+let wlRefreshPromise = null;
+let wlRefreshAgain = false;
+function refreshWatchlistChanges() {
+  if (wlRefreshPromise) {
+    // Pedido durante una actualización (p. ej. ticker recién agregado): se repite una vez al terminar.
+    wlRefreshAgain = true;
+    return wlRefreshPromise;
+  }
+  wlRefreshPromise = refreshWatchlistChangesNow().finally(() => {
+    wlRefreshPromise = null;
+    if (wlRefreshAgain) { wlRefreshAgain = false; refreshWatchlistChanges(); }
+  });
+  return wlRefreshPromise;
+}
+
+async function refreshWatchlistChangesNow() {
   const prof = getCurrentProfile();
-  const list = prof.watchlists[state.activeCategory] || [];
+  const allSyms = new Set();
+  Object.values(prof.watchlists || {}).forEach(list => (list || []).forEach(s => allSyms.add(s)));
   const stockSyms = [];
   const cryptoMap = {};
 
-  list.forEach(sym => {
+  allSyms.forEach(sym => {
     const r = resolveSymbolRouting(sym);
     if (r.type === "crypto") cryptoMap[sym] = r.query;
     else stockSyms.push({ orig: sym, query: r.query });
   });
 
-  for (const [orig, q] of Object.entries(cryptoMap)) {
+  const cryptoTask = (async () => {
+    const entries = Object.entries(cryptoMap);
+    if (!entries.length) return;
     try {
-      const res = await fetch(`https://api.binance.com/api/v3/ticker/24hr?symbol=${q}`);
+      const symbolsParam = encodeURIComponent(JSON.stringify([...new Set(entries.map(([, q]) => q))]));
+      const byQuery = {};
+      const res = await fetch(`https://api.binance.com/api/v3/ticker/24hr?symbols=${symbolsParam}`);
       if (res.ok) {
-        const d = await res.json();
-        const price = parseFloat(d.lastPrice);
-        state.wlMetrics[orig] = {
-          regPct: parseFloat(d.priceChangePercent),
-          extPct: null,
-          extLabel: ""
-        };
-        if (!isNaN(price)) evaluatePriceAlerts(orig, price);
+        (await res.json()).forEach(d => { byQuery[d.symbol] = d; });
+      } else {
+        // Un símbolo inválido hace fallar el pedido conjunto: se piden por separado, en paralelo.
+        await Promise.all(entries.map(([, q]) => fetch(`https://api.binance.com/api/v3/ticker/24hr?symbol=${q}`)
+          .then(r => (r.ok ? r.json() : null))
+          .then(d => { if (d) byQuery[d.symbol] = d; })
+          .catch(() => {})));
       }
+      entries.forEach(([orig, q]) => {
+        const d = byQuery[q];
+        if (!d) return;
+        const price = parseFloat(d.lastPrice);
+        state.wlMetrics[orig] = { regPct: parseFloat(d.priceChangePercent), extPct: null, extLabel: "" };
+        if (!isNaN(price)) evaluatePriceAlerts(orig, price);
+      });
     } catch {}
-  }
+  })();
 
+  const stockTask = (async () => {
   if (stockSyms.length && state.apis.alpacaKey) {
     try {
-      const uniqueQueries = [...new Set(stockSyms.map(s => s.query))].join(",");
+      const uniqueQueries = [...new Set(stockSyms.map(s => s.query))];
+      const groups = [];
+      for (let i = 0; i < uniqueQueries.length; i += 100) groups.push(uniqueQueries.slice(i, i + 100).join(","));
       const headers = { "APCA-API-KEY-ID": state.apis.alpacaKey, "APCA-API-SECRET-KEY": state.apis.alpacaSecret };
-      const res = await fetch(`https://data.alpaca.markets/v2/stocks/snapshots?symbols=${encodeURIComponent(uniqueQueries)}&feed=iex`, { headers });
-      if (res.ok) {
-        const snaps = await res.json();
-        stockSyms.forEach(({ orig, query }) => {
-          const s = snaps[query];
-          if (!s || !s.prevDailyBar || !s.dailyBar) return;
+      // IEX (tiempo real, pero solo ve las operaciones de su bolsa) + SIP demorado 15'
+      // (todas las bolsas). En pre/post muchas acciones no operan en IEX: con SIP
+      // demorado se obtiene su último precio igual. Se usa la operación más reciente.
+      // Prioridad 0: es lo que se ve en pantalla, va antes que la precarga.
+      const snapUrl = (feed, syms) => `https://data.alpaca.markets/v2/stocks/snapshots?symbols=${encodeURIComponent(syms)}&feed=${feed}`;
+      const getSnaps = async feed => {
+        const parts = await Promise.all(groups.map(g => alpacaFetch(snapUrl(feed, g), { headers }, 0)
+          .then(r => (r.ok ? r.json() : null))
+          .catch(() => null)));
+        if (!parts.some(Boolean)) return null;
+        return Object.assign({}, ...parts.filter(Boolean));
+      };
+      const [iexSnaps, sipSnaps] = await Promise.all([getSnaps("iex"), getSnaps("delayed_sip")]);
 
-          const prevClose = s.prevDailyBar.c;
-          const regClose = s.dailyBar.c;
-          const latestPrice = s.latestTrade?.p || regClose;
+      // Sesión actual en Nueva York: fuera del horario regular se muestra PRE o POST en todas.
+      const ny = getNyLocalParts(Math.floor(Date.now() / 1000));
+      const nyMins = ny.hour * 60 + ny.minute;
+      const nyWeekday = new Date(Date.UTC(ny.year, ny.month - 1, ny.day)).getUTCDay();
+      const isWeekend = nyWeekday === 0 || nyWeekday === 6;
+      const sessionLabel = isWeekend ? "POST"
+        : nyMins < (9 * 60 + 30) ? "PRE"
+        : nyMins >= 16 * 60 ? "POST"
+        : "";
+
+      if (iexSnaps || sipSnaps) {
+        stockSyms.forEach(({ orig, query }) => {
+          const si = iexSnaps && iexSnaps[query];
+          const ss = sipSnaps && sipSnaps[query];
+          // Velas diarias: IEX como hasta ahora (la variación del día no cambia); SIP si IEX no las trae.
+          const daily = (si && si.prevDailyBar && si.dailyBar) ? si : ss;
+          if (!daily || !daily.prevDailyBar || !daily.dailyBar) return;
+
+          const prevClose = daily.prevDailyBar.c;
+          const regClose = daily.dailyBar.c;
           if (!prevClose || !regClose) return;
+
+          const trades = [si && si.latestTrade, ss && ss.latestTrade].filter(t => t && t.p && t.t);
+          trades.sort((a, b) => new Date(b.t) - new Date(a.t));
+          const latestPrice = trades.length ? trades[0].p : regClose;
 
           const regPct = ((regClose - prevClose) / prevClose) * 100;
           let extPct = null;
           let extLabel = "";
 
-          if (latestPrice && Math.abs(latestPrice - regClose) / regClose > 0.0001) {
+          if (sessionLabel) {
             extPct = ((latestPrice - regClose) / regClose) * 100;
-            const ny = getNyLocalParts(Math.floor(Date.now() / 1000));
-            const mins = ny.hour * 60 + ny.minute;
-            extLabel = mins < (9 * 60 + 30) ? "PRE" : "POST";
+            extLabel = sessionLabel;
           }
 
           state.wlMetrics[orig] = { regPct, extPct, extLabel };
@@ -5747,7 +5950,9 @@ async function refreshWatchlistChanges() {
       }
     } catch {}
   }
+  })();
 
+  await Promise.all([cryptoTask, stockTask]);
   renderWatchlist();
 }
 
@@ -6226,6 +6431,40 @@ function refreshResearchUi() {
   syncResearchLevels();
   if (window.Research && window.Research.isOpen()) window.Research.render();
 }
+
+// ============================================================================
+// 22d. AVISO DE VERSIÓN NUEVA — las pestañas que quedan abiertas días enteras
+// (otra PC, celular) revisan cada 10 min si se publicó otra versión y ofrecen
+// recargar. Solo pide index.html (unos 25 KB) y nunca recarga sin permiso.
+// ============================================================================
+var APP_VERSION = (() => {
+  try {
+    const s = document.querySelector('script[src*="app.js"]');
+    return s ? new URL(s.src, location.href).searchParams.get("v") || "" : "";
+  } catch (_) { return ""; }
+})();
+
+async function checkForNewVersion() {
+  if (!APP_VERSION || document.getElementById("newVersionBanner")) return;
+  try {
+    const res = await fetch(`index.html?check=${Date.now()}`, { cache: "no-store" });
+    if (!res.ok) return;
+    const m = /app\.js\?v=([\w.-]+)/.exec(await res.text());
+    if (!m || m[1] === APP_VERSION) return;
+    const bar = document.createElement("div");
+    bar.id = "newVersionBanner";
+    bar.className = "new-version-banner";
+    bar.innerHTML = `<span>Hay una versión nueva de la terminal.</span><button type="button">Recargar</button><button type="button" class="nv-close" title="Más tarde">✕</button>`;
+    bar.querySelector("button").onclick = () => location.reload();
+    bar.querySelector(".nv-close").onclick = () => bar.remove();
+    document.body.appendChild(bar);
+  } catch (_) { /* sin conexión: se reintenta en el próximo ciclo */ }
+}
+
+setInterval(checkForNewVersion, 10 * 60 * 1000);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") checkForNewVersion();
+});
 
 // ============================================================================
 // 22c. GEX (Gamma Exposure) — el indicador vive en gex.js y solo se descarga si
@@ -8130,9 +8369,7 @@ document.getElementById("btnAddGexInd").addEventListener("click", async () => {
         ? resolveSymbolRouting(state.symbol)
         : { type: "stock", query: state.symbol };
 
-      const bars = route.type === "crypto"
-        ? await fetchCryptoBars(route.query, tf)
-        : await fetchAlpacaHybridBars(route.query, tf);
+      const bars = await fetchFinalBars(route, tf);
 
       if (Array.isArray(bars) && bars.length) {
         state.crtHtfCache.set(cacheKey, bars);

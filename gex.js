@@ -147,8 +147,7 @@
   }
 
   async function alpacaGet(url, headers) {
-    await waitForAlpacaSlot();
-    const res = await fetch(url, { headers });
+    const res = typeof alpacaFetch === "function" ? await alpacaFetch(url, { headers }, 1) : await fetch(url, { headers });
     if (res.status === 429) { noteAlpacaRateLimit(res); throw new Error("Alpaca pidió una pausa (límite de pedidos); reintenta solo"); }
     return res;
   }

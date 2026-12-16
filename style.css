@@ -624,6 +624,7 @@ body {
 }
 .wl-ext.pos { color: #38b2ac; }
 .wl-ext.neg { color: #fc8181; }
+.wl-ext.flat { color: #787b86; }
 
 .wl-del {
   display: none;
@@ -853,6 +854,39 @@ body {
   border-radius: 50%;
   background: #ffb74d;
   box-shadow: 0 0 0 2px var(--bg-panel);
+}
+.new-version-banner {
+  position: fixed;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  z-index: 3000;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 10px 9px 14px;
+  background: #10141d;
+  border: 1px solid #2962ff;
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  color: #d6dbe6;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.new-version-banner button {
+  background: #2962ff;
+  color: #fff;
+  border: 0;
+  border-radius: 5px;
+  padding: 5px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.new-version-banner button.nv-close {
+  background: transparent;
+  color: #8a93a6;
+  padding: 4px 6px;
 }
 .modal {
   position: fixed;
