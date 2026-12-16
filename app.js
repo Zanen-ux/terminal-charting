@@ -706,6 +706,7 @@ function refreshActiveProfileUi() {
   renderWatchlist();
   syncIndicatorSeries();
   refreshResearchUi();
+  ensureGexModule();
   requestRedraw();
 }
 
@@ -6227,6 +6228,45 @@ function refreshResearchUi() {
 }
 
 // ============================================================================
+// 22c. GEX (Gamma Exposure) — el indicador vive en gex.js y solo se descarga si
+// el perfil activo lo tiene o al agregarlo desde el menú de indicadores.
+// Cambiar GEX_SCRIPT_VERSION cada vez que se modifique gex.js.
+// ============================================================================
+var GEX_SCRIPT_VERSION = "2026-12-16";
+var gexScriptPromise = null;
+
+function loadGexModule() {
+  if (window.Gex) return Promise.resolve(window.Gex);
+  if (!gexScriptPromise) {
+    gexScriptPromise = new Promise((resolve, reject) => {
+      const s = document.createElement("script");
+      s.src = `gex.js?v=${GEX_SCRIPT_VERSION}`;
+      s.onload = () => window.Gex ? resolve(window.Gex) : reject(new Error("gex.js no se inicializó"));
+      s.onerror = () => { gexScriptPromise = null; reject(new Error("No se pudo cargar gex.js")); };
+      document.head.appendChild(s);
+    });
+  }
+  return gexScriptPromise;
+}
+
+function ensureGexModule() {
+  const prof = getCurrentProfile();
+  if (window.Gex || !prof || !Array.isArray(prof.indicators)) return;
+  if (prof.indicators.some(i => i.type === "GEX")) loadGexModule().catch(err => console.warn(err));
+}
+
+document.getElementById("btnAddGexInd").addEventListener("click", async () => {
+  document.getElementById("indicatorsMenu")?.classList.add("hidden");
+  try {
+    const G = await loadGexModule();
+    G.add();
+  } catch (err) {
+    console.error(err);
+    setStatus(err.message, "error");
+  }
+});
+
+// ============================================================================
 // 23. ARRANQUE DE LA TERMINAL
 // ============================================================================
 (async function init() {
@@ -6243,6 +6283,7 @@ function refreshResearchUi() {
   refreshWatchlistChanges();
   await Promise.all([loadFromGist(), loadChartData(true)]);
   refreshResearchUi();
+  ensureGexModule();
   setInterval(refreshWatchlistChanges, 30000);
   // El aviso del informe semanal se revisa al volver a la pestaña (cambio de semana).
   document.addEventListener("visibilitychange", () => {
