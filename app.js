@@ -7174,7 +7174,7 @@ var LAZY_MODULES = {
   keyLevels: { file: "keylevels.js", global: "KeyLevels", version: "2026-12-16",  types: ["KEY_LEVELS"] },
   derivs:    { file: "derivs.js",    global: "Derivs",    version: "2026-12-16c",  types: ["DERIVS"] },
   // Earnings ("E" en el gráfico, analistas, calendario): se carga si hay clave de Finnhub o FMP.
-  earnings:  { file: "earnings.js",  global: "Earnings",  version: "2026-12-16",  types: [] }
+  earnings:  { file: "earnings.js",  global: "Earnings",  version: "2026-12-16b",  types: [] }
 };
 setTimeout(() => {
   if (state.apis.finnhubKey || state.apis.fmpKey) loadLazyModule("earnings").catch(err => console.warn(err));

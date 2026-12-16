@@ -199,7 +199,6 @@
     const paneH = typeof chart.paneSize === "function" ? chart.paneSize().height : overlayCanvas.getBoundingClientRect().height - 28;
     const y = paneH - MARKER_R - 6;
     const today = isoDay(new Date());
-    const nextEv = data.events.find(e => e.date >= today);
 
     data.events.forEach(ev => {
       const x = eventX(ev, state.candles);
@@ -208,14 +207,6 @@
       const sp = surprise(ev.epsAct, ev.epsEst);
       const ring = upcoming ? "#e040fb" : sp === null ? "#787b86" : sp >= 0 ? "#26a69a" : "#ef5350";
 
-      if (ev === nextEv && upcoming) {
-        ctx.save();
-        ctx.strokeStyle = "rgba(224, 64, 251, 0.75)";
-        ctx.setLineDash([4, 4]);
-        ctx.lineWidth = 1;
-        ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, y - MARKER_R); ctx.stroke();
-        ctx.restore();
-      }
       ctx.beginPath();
       ctx.arc(x, y, MARKER_R, 0, Math.PI * 2);
       ctx.fillStyle = upcoming ? "#e040fb" : "rgba(16, 20, 29, 0.95)";
