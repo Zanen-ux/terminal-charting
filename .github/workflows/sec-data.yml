@@ -1,0 +1,46 @@
+# Cada noche baja de la SEC los formularios 4 (insiders) y 13F (fondos) y deja
+# los resultados en data/. Vercel publica el cambio solo, como cualquier subida.
+name: Datos SEC (insiders y fondos)
+
+on:
+  schedule:
+    - cron: "30 7 * * *"   # 07:30 UTC = 04:30 en Argentina, todos los días
+  workflow_dispatch:         # botón "Run workflow" para correrlo a mano
+    inputs:
+      minutos:
+        description: "Minutos máximos (30 = carga rápida: fondos + últimos días de insiders)"
+        default: "30"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sec-data
+  cancel-in-progress: false
+
+jobs:
+  datos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Descargar y procesar
+        shell: pwsh
+        env:
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+        run: ./scripts/sec-data.ps1 -MaxMinutes ${{ github.event.inputs.minutos || '280' }}
+
+      - name: Guardar los datos
+        if: always()
+        run: |
+          git config user.name "datos-sec"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data
+          if git diff --cached --quiet; then
+            echo "Sin cambios"
+          else
+            git commit -m "Datos SEC $(date -u +%F)"
+            git pull --rebase --autostash
+            git push
+          fi
