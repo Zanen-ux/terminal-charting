@@ -97,6 +97,7 @@
   // ------------------------------------------------------------------ fuentes
   function resolveSource() {
     const route = resolveSymbolRouting(state.symbol || "");
+    if (route.type === "ratio") return { kind: "none", underlying: route.query, reason: "GEX no aplica a cocientes" };
     if (route.type === "crypto") {
       const base = route.query.replace(/USDT$/, "");
       if (base === "BTC" || base === "ETH") return { kind: "deribit", currency: base, prefix: `${base}-`, label: `Deribit ${base}`, underlying: base };

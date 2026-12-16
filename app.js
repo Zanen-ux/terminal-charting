@@ -988,6 +988,7 @@ function aggregateStockSessionBars(bars1h, tf) {
 }
 
 function getPeriodSessionInfo(epochSec, routeType, stockSessionMode = "ETH", sessionPeriod = "D") {
+  if (routeType === "ratio") routeType = resolveSymbolRouting(state.symbol || "").sessionType || "stock";
   const isIntradayChart = !["1D", "1W", "1M", "1Y"].includes(state.timeframe);
 
   if (routeType === "crypto") {
@@ -1079,7 +1080,17 @@ function getPeriodSessionInfo(epochSec, routeType, stockSessionMode = "ETH", ses
 // 7. MOTOR DE DATOS HÍBRIDO + SOPORTE DE PETRÓLEO (CL / CL1! / USOIL)
 // ============================================================================
 function resolveSymbolRouting(rawSym) {
-  const s = rawSym.toUpperCase().trim();
+  const s = rawSym.toUpperCase().replace(/\s+/g, "");
+  // Cociente entre dos activos ("SPY/QQQ", "BTCUSDT/QQQ"): cada pata se resuelve por separado.
+  const ratio = parseRatioSymbol(s);
+  if (ratio) {
+    const legs = [resolveSymbolRouting(ratio[0]), resolveSymbolRouting(ratio[1])];
+    return {
+      type: "ratio", query: `${ratio[0]}/${ratio[1]}`, legs,
+      sessionType: legs.every(l => l.type === "crypto") ? "crypto" : "stock",
+      label: `Cociente · ${legs[0].query} ÷ ${legs[1].query}`
+    };
+  }
   if (s.endsWith("USDT")) return { type: "crypto", query: s, label: "BINANCE 24/7" };
   const aliases = {
     SPX500USD: { type: "stock", query: "SPY", label: "SPY · SIP+IEX (ETH)" },
@@ -1352,8 +1363,9 @@ const alpacaQueue = { items: [], active: 0, stamps: [], timer: null, seq: 0 };
 
 function alpacaPriorityFor(url) {
   try {
-    const q = resolveSymbolRouting(state.symbol || "").query;
-    if (q && url.includes(`/stocks/${encodeURIComponent(q)}/`)) return 0;
+    const r = resolveSymbolRouting(state.symbol || "");
+    const qs = r.type === "ratio" ? r.legs.map(l => l.query) : [r.query];
+    if (qs.some(q => q && url.includes(`/stocks/${encodeURIComponent(q)}/`))) return 0;
   } catch (_) {}
   if (url.includes("/options/") || url.includes("/v2/assets/")) return 1;
   return 2;
@@ -1601,6 +1613,13 @@ function connectLiveStream(route) {
   clearInterval(state.sipRefreshTimer);
   if (state.timeframe === "1Y") return;
 
+  if (route.type === "ratio") {
+    const sym = state.symbol;
+    const hasStock = route.legs.some(l => l.type === "stock");
+    state.sipRefreshTimer = setInterval(() => refreshRatioLive(sym), hasStock ? 30000 : 10000);
+    return;
+  }
+
   if (route.type === "crypto") {
     const interval = mapTimeframeBinance(state.timeframe);
     const stream = `${route.query.toLowerCase()}@kline_${interval}`;
@@ -1716,9 +1735,73 @@ function getViewCacheKey(route, tf) {
 }
 
 function fetchFinalBars(route, tf) {
+  if (route.type === "ratio") return fetchRatioBars(route, tf);
   return route.type === "crypto"
     ? fetchCryptoBars(route.query, tf)
     : fetchAlpacaHybridBars(route.query, tf).then(bars => cleanBadTicks(bars, route.query, tf));
+}
+
+// ---------------------------------------------------------------------------
+// COCIENTES ("SPY/QQQ", "BTCUSDT/ETHUSDT", "BTCUSDT/QQQ")
+// Se descargan las dos patas con las funciones normales (con su caché) y se
+// dividen vela a vela. Si las dos son del mismo tipo se usan todas las horas;
+// si se mezcla cripto con acciones, la grilla es la de la acción y la cripto
+// toma su última vela conocida en cada horario.
+// ---------------------------------------------------------------------------
+function parseRatioSymbol(s) {
+  const m = /^([A-Z0-9.\-!]{1,15})\/([A-Z0-9.\-!]{1,15})$/.exec(s);
+  return m && m[1] !== m[2] ? [m[1], m[2]] : null;
+}
+
+function divideBarSeries(a, b, grid) {
+  const out = [];
+  let ia = -1, ib = -1;
+  const asOf = (arr, idx, t) => { while (idx + 1 < arr.length && arr[idx + 1].time <= t) idx++; return idx; };
+  for (const t of grid) {
+    ia = asOf(a, ia, t);
+    ib = asOf(b, ib, t);
+    if (ia < 0 || ib < 0) continue;
+    const A = a[ia], B = b[ib];
+    // Una pata "vieja" (sin vela en este horario) aporta solo su cierre.
+    const pa = A.time === t ? A : { open: A.close, high: A.close, low: A.close, close: A.close };
+    const pb = B.time === t ? B : { open: B.close, high: B.close, low: B.close, close: B.close };
+    if (!(pb.open > 0 && pb.high > 0 && pb.low > 0 && pb.close > 0)) continue;
+    const o = pa.open / pb.open, c = pa.close / pb.close;
+    const h = pa.high / pb.high, l = pa.low / pb.low;
+    out.push({ time: t, open: o, close: c, high: Math.max(o, c, h, l), low: Math.min(o, c, h, l), volume: 0 });
+  }
+  return out;
+}
+
+async function fetchRatioBars(route, tf) {
+  const [la, lb] = route.legs;
+  const [a, b] = await Promise.all([fetchFinalBars(la, tf), fetchFinalBars(lb, tf)]);
+  if (!a.length || !b.length) throw new Error(`Sin velas para ${!a.length ? la.query : lb.query}`);
+  let grid;
+  if (la.type === lb.type) {
+    grid = [...new Set([...a, ...b].map(x => x.time))].sort((x, y) => x - y);
+  } else {
+    grid = (la.type === "stock" ? a : b).map(x => x.time);
+  }
+  return divideBarSeries(a, b, grid);
+}
+
+// En vivo: se vuelven a pedir las dos patas (descarga incremental) y se
+// actualizan solo las últimas velas, sin reiniciar el gráfico.
+async function refreshRatioLive(sym) {
+  if (state.symbol !== sym || document.hidden || state.activeLoads) return;
+  const route = resolveSymbolRouting(sym);
+  try {
+    const bars = await fetchFinalBars(route, state.timeframe);
+    if (state.symbol !== sym || !bars.length || !state.candles.length) return;
+    BarStore.put(getViewCacheKey(route, state.timeframe), bars.slice());
+    const last = state.candles[state.candles.length - 1];
+    const idx = bars.findIndex(x => x.time === last.time);
+    if (idx >= 0 && bars.length - idx <= 3) bars.slice(idx).forEach(upsertLiveBar);
+    else applyBarsToChart(bars, { preserveView: true });
+  } catch (err) {
+    console.warn("Cociente en vivo:", err);
+  }
 }
 
 // ----------------------------------------------------------------------------
@@ -1863,7 +1946,8 @@ const sleepMs = ms => new Promise(r => setTimeout(r, ms));
 
 function prefetchSymbol(sym, tf, maxAgeMs = PREFETCH_MAX_AGE_MS) {
   const route = resolveSymbolRouting(sym);
-  if (route.type === "stock" && !state.apis.alpacaKey) return Promise.resolve();
+  const needsAlpaca = route.type === "stock" || (route.type === "ratio" && route.legs.some(l => l.type === "stock"));
+  if (needsAlpaca && !state.apis.alpacaKey) return Promise.resolve();
   const viewKey = getViewCacheKey(route, tf);
   if (prefetchState.inflight.has(viewKey)) return prefetchState.inflight.get(viewKey);
 
@@ -2540,6 +2624,7 @@ function renderIndicatorsHud() {
 // ============================================================================
 async function ensureSessionSubBars(startSec, endSec) {
   const route = resolveSymbolRouting(state.symbol);
+  if (route.type === "ratio") return []; // un cociente no tiene volumen: sin perfiles
   const spanDays = (endSec - startSec) / 86400;
   const subTf = spanDays > 45 ? { bin: "1h", alp: "1Hour" } : { bin: "15m", alp: "15Min" };
   const cacheKey = `${route.query}_sess_${subTf.bin}_${Math.floor(startSec / 86400)}_${Math.floor(endSec / 86400)}`;
@@ -2727,6 +2812,7 @@ function requestIntrabarChunk(route, res, chunkId) {
   if (mem && (mem.final || now - mem.fetchedAt < INTRABAR_REFRESH_MS)) return;
   if (intrabar.pending.has(key) || (intrabar.failedUntil.get(key) || 0) > now) return;
   if (route.type === "stock" && !state.apis.alpacaKey) return;
+  if (route.type === "ratio") return;
 
   intrabar.pending.add(key);
   intrabar.queue.push(async () => {
@@ -3494,6 +3580,7 @@ function getSubTimeframeForFRVP(tf, spanSec) {
 
 async function ensureFRVPSubBars(startSec, endSec) {
   const route = resolveSymbolRouting(state.symbol);
+  if (route.type === "ratio") return [];
   const spanSec = Math.max(3600, endSec - startSec);
   const subTf = spanSec > 120 * 86400
     ? { bin: "1h", alp: "1Hour" }
@@ -5880,6 +5967,22 @@ async function searchLiveSymbols(query) {
   if (!q) return SYMBOL_CATALOG;
 
   const qUp = q.toUpperCase();
+
+  // Cociente "A/B": se ofrece tal cual (y, si alguna pata es una cripto
+  // conocida escrita sin USDT, también la versión con USDT).
+  if (qUp.includes("/")) {
+    const legs = parseRatioSymbol(qUp.replace(/\s+/g, ""));
+    if (!legs) {
+      return [{ symbol: qUp, name: "Escribí dos símbolos separados por /, por ejemplo SPY/QQQ", cat: "Cocientes", tag: "RATIO", exchange: "—", color: "#805ad5", invalid: true }];
+    }
+    const isCryptoBase = l => !l.endsWith("USDT") && SYMBOL_CATALOG.some(s => s.symbol === `${l}USDT`);
+    const options = [legs];
+    if (legs.some(isCryptoBase)) options.unshift(legs.map(l => isCryptoBase(l) ? `${l}USDT` : l));
+    return options.map(([a, b]) => ({
+      symbol: `${a}/${b}`, name: `Cociente: ${a} dividido ${b}`, cat: "Cocientes", tag: "RATIO", exchange: "COCIENTE", color: "#805ad5"
+    }));
+  }
+
   const localMatches = SYMBOL_CATALOG.filter(
     item => item.symbol.includes(qUp) || item.name.toUpperCase().includes(qUp)
   );
@@ -5950,7 +6053,7 @@ async function renderSymbolSearchResults(query) {
   const all = await searchLiveSymbols(query);
   const filtered = tvActiveCategory === "Todos"
     ? all
-    : all.filter(item => item.cat === tvActiveCategory);
+    : all.filter(item => item.cat === tvActiveCategory || item.cat === "Cocientes");
 
   container.innerHTML = "";
   if (!filtered.length) {
@@ -5993,6 +6096,7 @@ async function renderSymbolSearchResults(query) {
     }
 
     row.onclick = () => {
+      if (item.invalid) return;
       state.symbol = item.symbol;
       document.getElementById("symbolSearchModal").classList.add("hidden");
       renderWatchlist();
@@ -6017,7 +6121,8 @@ document.getElementById("tvSearchInput").addEventListener("input", e => {
 
 document.getElementById("tvSearchInput").addEventListener("keydown", e => {
   if (e.key === "Enter") {
-    const val = e.target.value.trim().toUpperCase();
+    const val = e.target.value.toUpperCase().replace(/\s+/g, "");
+    if (val.includes("/") && !parseRatioSymbol(val)) { setStatus("Cociente inválido: usá dos símbolos separados por /, por ejemplo SPY/QQQ", "warn"); return; }
     if (val) {
       state.symbol = val;
       document.getElementById("symbolSearchModal").classList.add("hidden");
@@ -6165,6 +6270,7 @@ async function refreshWatchlistChangesNow() {
 
   allSyms.forEach(sym => {
     const r = resolveSymbolRouting(sym);
+    if (r.type === "ratio") return; // los cocientes no tienen cotización propia
     if (r.type === "crypto") cryptoMap[sym] = r.query;
     else stockSyms.push({ orig: sym, query: r.query });
   });
@@ -6412,6 +6518,14 @@ async function refreshSymbolDetail(force = false) {
   symDetail.at = Date.now();
   symDetail.loading = true;
   renderSymbolDetail();
+  if (route.type === "ratio") {
+    // El cociente se calcula con las velas del gráfico: no hace falta pedir nada.
+    symDetail.meta = { name: `${route.legs[0].query} ÷ ${route.legs[1].query}`, exchange: "COCIENTE", tag: "RATIO", color: "#805ad5" };
+    symDetail.data = { type: "ratio" };
+    symDetail.loading = false;
+    renderSymbolDetail();
+    return;
+  }
   try {
     const [meta, data] = await Promise.all([
       getSymbolMeta(sym, route),
@@ -6440,6 +6554,35 @@ function liveDetailPrice(d) {
   return { main: d.last, ext: live };
 }
 
+// Ficha de un cociente: valor actual, variación y rango de las últimas 24 h
+// (calculados con las velas del gráfico).
+function ratioDetailHtml(route) {
+  const bars = symDetail.sym === state.symbol ? state.candles : [];
+  if (!bars.length) return `<div class="sd-msg">Cargando…</div>`;
+  const last = bars[bars.length - 1];
+  const from = last.time - 86400;
+  let ref = bars[0];
+  let hi = -Infinity, lo = Infinity;
+  for (let i = bars.length - 1; i >= 0; i--) {
+    const b = bars[i];
+    if (b.time <= from) { ref = b; break; }
+    hi = Math.max(hi, b.high);
+    lo = Math.min(lo, b.low);
+  }
+  if (!isFinite(hi)) { hi = last.high; lo = last.low; }
+  const daily = ["1D", "1W", "1M", "1Y"].includes(state.timeframe);
+  const chg = last.close - ref.close;
+  const pct = ref.close ? (chg / ref.close) * 100 : 0;
+  const cls = chg > 0 ? "pos" : chg < 0 ? "neg" : "flat";
+  const sign = chg > 0 ? "+" : "";
+  const fmt = v => v.toLocaleString("es-AR", { minimumFractionDigits: 4, maximumFractionDigits: 4 });
+  return `
+    <div class="sd-price-row"><span class="sd-price ${cls}">${fmt(last.close)}</span></div>
+    <div class="sd-chg ${cls}">${sign}${fmt(chg)} &nbsp;${sign}${pct.toFixed(2)}% <span class="sd-muted">${daily ? "vs. vela anterior" : "en 24 h"}</span></div>
+    <div class="sd-range"><span>Mín. ${fmt(daily ? last.low : lo)}</span><span>${daily ? "Rango de la vela" : "Rango 24 h"}</span><span>Máx. ${fmt(daily ? last.high : hi)}</span></div>
+    <div class="sd-msg">Sube cuando ${escapeHtmlText(route.legs[0].query)} rinde mejor que ${escapeHtmlText(route.legs[1].query)}.</div>`;
+}
+
 function renderSymbolDetail() {
   const body = document.getElementById("symDetailBody");
   if (!body) return;
@@ -6456,10 +6599,14 @@ function renderSymbolDetail() {
       <span class="sd-sym">${escapeHtmlText(sym)}</span>
     </div>
     <div class="sd-name">${escapeHtmlText(meta.name || route.query)} · ${escapeHtmlText(meta.exchange || (route.type === "crypto" ? "BINANCE" : "US"))}</div>
-    <div class="sd-type">${route.type === "crypto" ? "Spot · Cripto" : (meta.tag === "ETF" ? "Fondo · ETF" : "Acción")}${route.query !== sym ? ` · datos de ${escapeHtmlText(route.query)}` : ""}</div>`;
+    <div class="sd-type">${route.type === "ratio" ? "Cociente entre dos activos" : route.type === "crypto" ? "Spot · Cripto" : (meta.tag === "ETF" ? "Fondo · ETF" : "Acción")}${route.type !== "ratio" && route.query !== sym ? ` · datos de ${escapeHtmlText(route.query)}` : ""}</div>`;
 
   if (!d) {
     body.innerHTML = head + `<div class="sd-msg">${symDetail.loading ? "Cargando…" : escapeHtmlText(symDetail.error || "Sin datos")}</div>`;
+    return;
+  }
+  if (d.type === "ratio") {
+    body.innerHTML = head + ratioDetailHtml(route);
     return;
   }
 
@@ -7169,7 +7316,7 @@ document.addEventListener("visibilitychange", () => {
 // (y subir el ?v= de app.js en index.html para que los navegadores lo noten).
 // ============================================================================
 var LAZY_MODULES = {
-  gex:       { file: "gex.js",       global: "Gex",       version: "2026-12-16c", types: ["GEX", "EXPECTED_MOVE"] },
+  gex:       { file: "gex.js",       global: "Gex",       version: "2026-12-16-ratio", types: ["GEX", "EXPECTED_MOVE"] },
   crt:       { file: "crt.js",       global: "CrtModule", version: "2026-12-16",  types: ["CRT"] },
   keyLevels: { file: "keylevels.js", global: "KeyLevels", version: "2026-12-16",  types: ["KEY_LEVELS"] },
   derivs:    { file: "derivs.js",    global: "Derivs",    version: "2026-12-16c",  types: ["DERIVS"] },
@@ -7258,11 +7405,12 @@ function getSessionStats() {
     sessionStatsState.at = 0;
   }
   const stale = Date.now() - sessionStatsState.at > 2 * 60 * 1000;
-  if (stale && !sessionStatsState.loading && !(route.type === "stock" && !state.apis.alpacaKey)) {
+  const needsAlpaca = route.type === "stock" || (route.type === "ratio" && route.sessionType === "stock");
+  if (stale && !sessionStatsState.loading && !(needsAlpaca && !state.apis.alpacaKey)) {
     sessionStatsState.loading = fetchFinalBars(route, "30m")
       .then(bars => {
         if (sessionStatsState.key !== key) return;
-        sessionStatsState.stats = buildSessionStats(bars, route.type);
+        sessionStatsState.stats = buildSessionStats(bars, route.sessionType || route.type);
         sessionStatsState.at = Date.now();
         requestRedraw();
         document.dispatchEvent(new CustomEvent("sessionstats"));
